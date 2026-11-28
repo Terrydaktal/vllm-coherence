@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-LAUNCHER = ROOT / "scripts/pi-remote-qwen-radiance"
+LAUNCH_HELPER = ROOT / "scripts/pi-radiance-launch-helper"
 CONTAINER_ID = "a" * 64
 
 
@@ -37,7 +37,7 @@ def run_warmup(
     policy="pi-startup-warmup-v1",
 ):
     (tmp_path / "cache").mkdir(mode=0o700, exist_ok=True)
-    source = LAUNCHER.read_text()
+    source = LAUNCH_HELPER.read_text()
     source = source.replace('"max_tokens":96', f'"max_tokens":{payload_tokens}')
     source = source.replace('policy = "pi-startup-warmup-v1"', f"policy = {policy!r}")
     start = source.index("if [[ ${QWEN_PI_SKIP_WARMUP:-0} != 1 ]]; then")

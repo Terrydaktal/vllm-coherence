@@ -142,7 +142,10 @@ def host_resources():
 
 def legacy_contract(root: Path, *, container=None, abi=None, cache_root=None) -> dict:
     """Derive the same pinned contract as the existing launcher, without eval."""
-    text = (root / "scripts/pi-remote-qwen-radiance").read_text()
+    try:
+        text = (root / "scripts/pi-radiance-launch-helper").read_text()
+    except FileNotFoundError:
+        text = (root / "scripts/pi-remote-qwen-radiance").read_text()
 
     def constant(name):
         found = re.findall(

@@ -21,7 +21,7 @@ test("installed Pi extension binds through its launcher symlink and decorates th
   t.after(() => rm(directory, { recursive: true, force: true }));
   const source = `
     import assert from "node:assert/strict";
-    import { mkdir, rename, symlink, writeFile } from "node:fs/promises";
+    import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
     import { join } from "node:path";
     import { pathToFileURL } from "node:url";
     const cwd = ${JSON.stringify(directory)};
@@ -48,6 +48,11 @@ test("installed Pi extension binds through its launcher symlink and decorates th
     process.argv[1] = selector;
     process.env.QWEN_PI_LATEST_LAUNCHER = selector;
     delete process.env.QWEN_PI_RUNNING_RELEASE;
+    const profileFiles = ["pi-remote-qwen-radiance", "pi_radiance_connection.py", "pi-radiance-launch-helper"]
+      .map((name) => join(cwd, name));
+    const profileSource = "# synthetic launch profile\\n";
+    await Promise.all(profileFiles.map((path) => writeFile(path, profileSource)));
+    process.env.QWEN_PI_BUILD_PROFILE_FILES = JSON.stringify(profileFiles);
     const agentDir = join(cwd, "agent");
     await mkdir(agentDir);
     await mkdir(join(cwd, "runtime"), { mode: 0o700 });
@@ -103,6 +108,18 @@ test("installed Pi extension binds through its launcher symlink and decorates th
       const terminal = new ProcessTerminal();
       terminal.setTitle("π - Synthetic session - project-alpha");
       assert.equal(writes.at(-1), "\\x1b]0;π - Synthetic session - project-alpha\\x07");
+      const readReceipt = async () => JSON.parse(await readFile(guard.monitor.recordPath, "utf8"));
+      const originalReceipt = await readReceipt();
+      await writeFile(profileFiles[1], "# connection helper updated\\n");
+      await guard.monitor.check();
+      assert.equal(guard.monitor.outdated, true, "a launcher dependency change requires restart");
+      assert.equal(writes.at(-1), "\\x1b]0;π\\u0336 - Synthetic session - project-alpha\\x07");
+      const changedReceipt = await readReceipt();
+      assert.deepEqual(changedReceipt.running, originalReceipt.running);
+      assert.notEqual(changedReceipt.latest.extensions_fingerprint, originalReceipt.latest.extensions_fingerprint);
+      await writeFile(profileFiles[1], profileSource);
+      await guard.monitor.check();
+      assert.equal(guard.monitor.outdated, false);
       const activate = async (entry) => {
         const staged = join(cwd, "pi.next");
         await symlink(entry, staged);
@@ -189,7 +206,7 @@ test("installed Pi extension binds through its launcher symlink and decorates th
   assert.equal(result.error?.code, undefined, result.stderr || result.error?.message);
   assert.equal(result.status, 0, result.stderr || result.stdout);
   const receipt = JSON.parse(result.stdout.trim());
-  assert.deepEqual(receipt, { networkRequests: 0, inferenceRequests: 0, titles: 5, nativeTitleChecks: 9 });
+  assert.deepEqual(receipt, { networkRequests: 0, inferenceRequests: 0, titles: 7, nativeTitleChecks: 9 });
 });
 
 

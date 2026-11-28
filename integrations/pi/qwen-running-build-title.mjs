@@ -2,7 +2,7 @@ import { createRunningBuildMonitor, strikeAppTitle } from "./qwen-running-build.
 import { createRequire } from "node:module";
 import { readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, resolve, sep } from "node:path";
+import { basename, isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const GUARD = Symbol.for("coherence.pi.running-build-title.v1");
@@ -38,6 +38,17 @@ function extensionRoots(args = process.argv) {
     else if (args[index].startsWith("--extension=")) roots.push(args[index].slice("--extension=".length));
   }
   return roots;
+}
+
+export function launchProfileFiles(env = process.env) {
+  if (env.QWEN_PI_BUILD_PROFILE_FILES) {
+    try {
+      const files = JSON.parse(env.QWEN_PI_BUILD_PROFILE_FILES);
+      if (Array.isArray(files) && files.length && files.every((path) =>
+        typeof path === "string" && isAbsolute(path) && !path.includes("\0"))) return files;
+    } catch { /* Older launchers still supply a single profile path. */ }
+  }
+  return env.QWEN_PI_BUILD_PROFILE ? [env.QWEN_PI_BUILD_PROFILE] : [];
 }
 
 async function discoveredExtensions() {
@@ -107,7 +118,7 @@ export default function runningBuildTitle(pi) {
     const { entrypoint, ProcessTerminal } = await runningTerminalRuntime();
     const guard = installRunningBuildTitle(ProcessTerminal, { monitorOptions: {
       entrypoint, recordBuild: true, extensionRootProvider: discoveredExtensions,
-      profileFiles: process.env.QWEN_PI_BUILD_PROFILE ? [process.env.QWEN_PI_BUILD_PROFILE] : [],
+      profileFiles: launchProfileFiles(),
     } });
     guard.setCwd(ctx.sessionManager?.getCwd?.() ?? ctx.cwd);
     // Identity I/O never blocks session admission or model generation.

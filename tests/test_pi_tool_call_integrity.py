@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EXTENSION = ROOT / "integrations" / "pi" / "qwen-tool-call-integrity.mjs"
 MAIN_LAUNCHER = ROOT / "scripts" / "pi-remote-qwen"
 AGGRESSIVE_LAUNCHER = ROOT / "scripts" / "pi-remote-qwen-aggressive"
-RADIANCE_LAUNCHER = ROOT / "scripts" / "pi-remote-qwen-radiance"
+RADIANCE_LAUNCH_HELPER = ROOT / "scripts" / "pi-radiance-launch-helper"
 
 
 def run_harness(source: str) -> subprocess.CompletedProcess[str]:
@@ -115,7 +115,7 @@ def test_dflash_startup_warmup_covers_multi_token_shape_and_fails_on_inference_j
 
 
 def test_radiance_warmup_fails_closed_if_remote_jit_log_cannot_be_checked() -> None:
-    source = RADIANCE_LAUNCHER.read_text(encoding="utf-8")
+    source = RADIANCE_LAUNCH_HELPER.read_text(encoding="utf-8")
     assert '"max_tokens":96' in source
     assert "Output exactly sixty-four short words separated by spaces" in source
     assert "JIT compilation during inference" in source

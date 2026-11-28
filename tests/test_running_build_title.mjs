@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import runningBuildTitle, { expandTitleCwd, installRunningBuildTitle } from "../integrations/pi/qwen-running-build-title.mjs";
+import runningBuildTitle, { expandTitleCwd, installRunningBuildTitle, launchProfileFiles } from "../integrations/pi/qwen-running-build-title.mjs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -25,6 +25,17 @@ test("native titles use the whole home-relative cwd without changing session nam
   for (const title of ["", "custom title", "π - Other project", "π - ~/tasks/emma"]) {
     assert.equal(expandTitleCwd(title, cwd, home), title);
   }
+});
+
+test("launch profile declares all launcher dependencies and accepts the older scalar profile", () => {
+  const legacy = { QWEN_PI_BUILD_PROFILE: "/fixtures/old-launcher" };
+  const files = ["/fixtures/pi-remote-qwen-radiance", "/fixtures/pi_radiance_connection.py", "/fixtures/pi-radiance-launch-helper"];
+  assert.deepEqual(launchProfileFiles({ ...legacy, QWEN_PI_BUILD_PROFILE_FILES: JSON.stringify(files) }), files);
+  assert.deepEqual(launchProfileFiles(legacy), [legacy.QWEN_PI_BUILD_PROFILE]);
+  for (const value of ["{", "[]", '["relative-path"]', "[42]"]) {
+    assert.deepEqual(launchProfileFiles({ ...legacy, QWEN_PI_BUILD_PROFILE_FILES: value }), [legacy.QWEN_PI_BUILD_PROFILE]);
+  }
+  assert.deepEqual(launchProfileFiles({}), []);
 });
 
 test("cwd updates keep the stale marker and distinguish projects with identical basenames", (t) => {

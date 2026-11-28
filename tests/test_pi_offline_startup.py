@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
+import pty
+import select
 import signal
 import subprocess
 import time
@@ -48,6 +51,7 @@ else:
 with Path(os.environ["FAKE_SSH_CALLS"]).open("a") as output:
     output.write(json.dumps({
         "kind": kind, "arguments": arguments, "pid": os.getpid(),
+        "parent_pid": os.getppid(),
         "start_ticks": Path("/proc/self/stat").read_text().rpartition(")")[2].split()[19],
     }) + "\\n")
 mode = os.environ["FAKE_BACKEND_MODE"]
@@ -89,6 +93,7 @@ if sys.argv[1:] == ["--version"]:
     sys.exit(0)
 connection_path = Path(os.environ["QWEN_RADIANCE_CONNECTION_STATE"])
 invocation = {
+    "parent_pid": os.getppid(),
     "arguments": sys.argv[1:],
     "environment": {
         key: value for key, value in os.environ.items()
@@ -203,6 +208,17 @@ def test_offline_reuse_does_not_bypass_the_existing_pinned_pi(tmp_path: Path) ->
     assert not Path(environment["FAKE_PI_INVOCATION"]).exists()
 
 
+def test_normal_launch_exits_if_host_cannot_be_reached(tmp_path: Path) -> None:
+    environment, _, project = _offline_environment(tmp_path, "transport-offline")
+    result = subprocess.run(
+        [str(RADIANCE_LAUNCHER), "--no-install"],
+        cwd=project, env=environment, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 2
+    assert "backend host could not be reached" in result.stderr
+    assert not Path(environment["FAKE_PI_INVOCATION"]).exists()
+
+
 def test_reuse_opens_pi_during_stalled_ssh_and_cleans_up_its_worker(tmp_path: Path) -> None:
     environment, _, project = _offline_environment(tmp_path, "transport-stalled")
     environment["FAKE_PI_WAIT_FOR_SSH"] = "1"
@@ -228,21 +244,84 @@ def test_reuse_opens_pi_during_stalled_ssh_and_cleans_up_its_worker(tmp_path: Pa
                         pass
 
 
-def test_reuse_publishes_ready_only_after_the_authenticated_worker_is_ready(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reuse", [False, True])
+def test_launch_modes_share_the_authenticated_tunnel(tmp_path: Path, reuse: bool) -> None:
     environment, _, project = _offline_environment(tmp_path, "online")
     environment["FAKE_PI_WAIT_FOR_READY"] = "1"
 
-    result = _run_launcher(environment, project)
+    options = ["--reuse-existing"] if reuse else []
+    result = subprocess.run(
+        [str(RADIANCE_LAUNCHER), *options, "--no-install"],
+        cwd=project, env=environment, capture_output=True, text=True, timeout=15,
+    )
 
     assert result.returncode == 0, result.stderr
     invocation = json.loads(Path(environment["FAKE_PI_INVOCATION"]).read_text(encoding="utf-8"))
-    assert invocation["connection"]["state"] in {"offline", "checking"}
+    if reuse:
+        assert invocation["connection"]["state"] in {"offline", "checking"}
+    else:
+        assert invocation["connection"]["state"] == "ready"
     ready = invocation["connection_after_wait"]
     assert ready["state"] == "ready"
     assert ready["local_port"] == int(invocation["environment"]["QWEN_RADIANCE_LOCAL_PORT"])
-    kinds = [
-        json.loads(line)["kind"]
+    calls = [
+        json.loads(line)
         for line in Path(environment["FAKE_SSH_CALLS"]).read_text(encoding="utf-8").splitlines()
     ]
-    assert kinds == ["preflight", "authenticate-backend", "tunnel", "warmup"]
+    assert [call["kind"] for call in calls] == ["preflight", "authenticate-backend", "tunnel", "warmup"]
+    backend_args = calls[1]["arguments"]
+    assert backend_args[backend_args.index("--") + 8] == ("1" if reuse else "0")
+    tunnel = calls[2]
+    assert tunnel["parent_pid"] == ready["supervisor_pid"]
+    assert tunnel["parent_pid"] == invocation["parent_pid"]
+    assert not _same_process_alive(tunnel["pid"], tunnel["start_ticks"])
     assert not _same_process_alive(ready["supervisor_pid"], ready["supervisor_start_ticks"])
+
+
+def test_normal_launch_returns_the_terminal_and_pis_exit_status(tmp_path: Path) -> None:
+    environment, _, project = _offline_environment(tmp_path, "online")
+    _write_executable(
+        tmp_path / "bin" / "pi",
+        """\
+#!/usr/bin/env python3
+import os
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("0.84.2")
+    sys.exit(0)
+assert os.tcgetpgrp(0) == os.getpgrp()
+print("PTY_PI_READY", flush=True)
+assert sys.stdin.readline().strip() == "synthetic input"
+sys.exit(7)
+""",
+    )
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir(project)
+        os.execve(RADIANCE_LAUNCHER, [str(RADIANCE_LAUNCHER), "--no-install"], environment)
+    output = b""
+    typed = False
+    status = None
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    output += os.read(master, 4096)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+            if not typed and b"PTY_PI_READY" in output:
+                os.write(master, b"synthetic input\n")
+                typed = True
+            child, result = os.waitpid(pid, os.WNOHANG)
+            if child:
+                status = result
+                break
+        assert typed, output.decode(errors="replace")
+        assert status is not None and os.waitstatus_to_exitcode(status) == 7, output.decode(errors="replace")
+    finally:
+        os.close(master)
+        if status is None:
+            os.kill(pid, signal.SIGTERM)
+            os.waitpid(pid, 0)

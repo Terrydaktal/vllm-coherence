@@ -10,55 +10,63 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-LAUNCHER = ROOT / "scripts/pi-remote-qwen-radiance"
+LAUNCH_HELPER = ROOT / "scripts/pi-radiance-launch-helper"
 
 
 def test_session_search_dependencies_are_owned_files_and_the_tool_is_loaded(tmp_path):
-    source = LAUNCHER.read_text()
+    source = LAUNCH_HELPER.read_text()
     definitions = "\n".join(
-        line for line in source.splitlines() if line.startswith("readonly session_search_")
+        line for line in source.splitlines()
+        if line.startswith(("readonly search_tools_root=", "readonly session_search_", "session_search_directory="))
     )
     assert definitions
-    start = source.index('for config_file in ')
+    start = source.index("declare -a session_search_options=()")
     end = source.index('\njq -e ', start)
     validation = source[start:end]
-    names = set(re.findall(r'\$([a-z_]+)', validation)) - {"config_file"}
-    integration = tmp_path / "integrations/pi"
-    integration.mkdir(parents=True)
-    for name in ("qwen-session-search.mjs", "qwen-session-search-worker.mjs", "qwen-session-index.mjs"):
-        (integration / name).write_text("public synthetic module\n")
+    search_tools = tmp_path / "pi-search-tools"
+    session_dir = search_tools / "session-search"
+    session_dir.mkdir(parents=True)
+    for name in ("index.mjs", "worker.mjs", "transcript-index.mjs"):
+        (session_dir / name).write_text("public synthetic module\n")
     safe = tmp_path / "safe"
     safe.write_text("public synthetic config\n")
-    variables = "\n".join(
-        f"{name}={shlex.quote(str(safe))}" for name in sorted(names)
-        if not name.startswith("session_search_")
+    setup = (
+        f"set -eu\nproject_root={shlex.quote(str(tmp_path))}\n"
+        f"QWEN_PI_SEARCH_TOOLS_ROOT={shlex.quote(str(search_tools))}\n"
+        f"{definitions}\n"
     )
-    setup = f"set -eu\nproject_root={shlex.quote(str(tmp_path))}\n{definitions}\n{variables}\n"
     setup += 'die() { printf "%s\\n" "$*" >&2; exit 2; }\n'
     accepted = subprocess.run(["bash", "-s"], input=setup + validation,
                               capture_output=True, text=True, timeout=5, check=False)
     assert accepted.returncode == 0, accepted.stderr
-    worker = integration / "qwen-session-search-worker.mjs"
+    worker = session_dir / "worker.mjs"
     worker.unlink()
     worker.symlink_to(safe)
     rejected = subprocess.run(["bash", "-s"], input=setup + validation,
                               capture_output=True, text=True, timeout=5, check=False)
     assert rejected.returncode == 2
-    assert "qwen-session-search-worker.mjs" in rejected.stderr
-    start = source.index("declare -a pi_options=(")
-    end = source.index("\n)", start) + 2
-    options = source[start:end]
+    assert "worker.mjs" in rejected.stderr
+    option_declaration = re.search(r"(?ms)^\s*(declare -a pi_options=\(.*?\n[ \t]*\))", source)
+    assert option_declaration is not None
+    options = option_declaration[1]
     variables = "\n".join(
         f"{name}={shlex.quote(name)}" for name in sorted(set(re.findall(r'\$([a-z_]+)', options)))
         if name != "session_search_extension"
     )
-    command = setup + variables + "\n" + options + '\nprintf "%s\\n" "${pi_options[@]}"\n'
+    worker.unlink()
+    worker.write_text("public synthetic module\n")
+    command = setup + validation + "\n" + variables + "\n" + options + '\nprintf "%s\\n" "${pi_options[@]}"\n'
     result = subprocess.run(["bash", "-s"], input=command,
                             capture_output=True, text=True, timeout=5, check=True)
     arguments = result.stdout.splitlines()
-    extension = str(integration / "qwen-session-search.mjs")
+    extension = str(session_dir / "index.mjs")
     assert arguments.count(extension) == 1
     assert arguments[arguments.index(extension) - 1] == "--extension"
+    for path in session_dir.iterdir():
+        path.unlink()
+    absent = subprocess.run(["bash", "-s"], input=command,
+                            capture_output=True, text=True, timeout=5, check=True)
+    assert extension not in absent.stdout.splitlines()
 
 
 def digest(path):
@@ -140,7 +148,7 @@ def preflight_fixture(tmp_path):
 
 
 def run_local_preflight(variables, reuse):
-    source = LAUNCHER.read_text()
+    source = LAUNCH_HELPER.read_text()
     start = source.index('[[ $(sha256sum -- "$abi_source"')
     end = source.index("\njq -e --arg model", start)
     setup = "\n".join(f"{key}={shlex.quote(value)}" for key, value in variables.items())
@@ -222,7 +230,7 @@ def test_reuse_always_checks_remote_hashes_before_preflight_exit(tmp_path, tampe
         (deployed / name).write_bytes(files[name].read_bytes())
     if tamper:
         (deployed / tamper).write_text("wrong deployed source\n")
-    source = LAUNCHER.read_text()
+    source = LAUNCH_HELPER.read_text()
     invocation = re.search(
         r'(?m)^[ \t]*ssh -T "\$remote_host" /usr/bin/bash -s -- \\\n[ \t]*"\$remote_launcher"',
         source,
@@ -386,7 +394,7 @@ def test_actual_remote_authentication_keeps_complete_compatibility_list_over_ssh
         "abi_source": str(abi),
         "remote_host": "fixture-host",
     }
-    source = LAUNCHER.read_text()
+    source = LAUNCH_HELPER.read_text()
     start = source.index("backend_log=$(\n")
     delimiter = "\nREMOTE_BACKEND\n"
     command_end = re.search(

@@ -72,8 +72,8 @@ claim to fix every malformed generation or prove backend numerical equivalence.
 
 ```bash
 node --test tests/test_searchtool_recovery.mjs tests/test_searchtool_recovery_sdk.mjs
-shellcheck scripts/pi-remote-qwen-radiance
-shfmt -d scripts/pi-remote-qwen-radiance
+shellcheck scripts/pi-radiance-launch-helper
+shfmt -d scripts/pi-radiance-launch-helper
 ```
 
 Tests exercise actual Pi 0.84.2 scheduling with a synthetic provider and number

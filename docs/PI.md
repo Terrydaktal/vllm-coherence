@@ -49,9 +49,12 @@ file I/O cannot turn a newly published receipt into a false future timestamp.
 
 `--reuse-existing` never starts a backend. Use `/backend status` or `/backend
 start`, then retry the request once the connection is ready; Pi does not need
-restarting. Closing Pi closes its connection worker and owned tunnel. Starting
-without `--reuse-existing` retains the normal backend startup behavior, and
-`--preflight-only` still fails when remote authentication cannot complete.
+restarting. One Python launcher holds the port lease and owns Pi and SSH in both
+modes. Its Bash helper exits after authentication and warmup. Starting without
+`--reuse-existing` can start a stopped backend and waits for readiness before
+opening Pi. Once Pi opens, both modes can reconnect to a running backend and
+both close the tunnel when Pi exits. `--preflight-only` still fails when remote
+authentication cannot complete.
 
 ## Recognize an older running Pi
 
