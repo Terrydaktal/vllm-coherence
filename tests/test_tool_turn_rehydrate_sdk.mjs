@@ -44,14 +44,15 @@ test("installed Pi condenses a result and rehydrates live and historical archive
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
   const assistant = (text) => ({ role: "assistant", api: model.api, provider: model.provider, model: model.id,
     timestamp: Date.now(), content: [{ type: "text", text }], stopReason: "stop", usage });
-  const lines = Array.from({ length: 240 }, (_, index) => `row-${String(index + 1).padStart(3, "0")} ${"x".repeat(90)}`);
+  // Exercise both archive workers through the SDK's production extension loader.
+  const lines = Array.from({ length: 3000 }, (_, index) => `row-${String(index + 1).padStart(3, "0")} ${"x".repeat(90)}`);
   lines[116] = "archived-sdk-fact=sea-otter-625";
   const original = `${lines.join("\n")}\n`;
   const originalDigest = digest(original);
   const fixtureResult = { content: [{ type: "text", text: original }], details: { fixtureSource: "synthetic original" } };
   const historicalFact = "historical-sdk-fact=violet-badger-943";
   const historical = Buffer.from(JSON.stringify({ archive_schema: "qwen-pi-archived-tool-turn-v1", tool_name: "fixture", tool_call_id: "earlier-fixture",
-    tool_result_entry: { type: "message", message: { role: "toolResult", content: [{ type: "text", text: `before\n${historicalFact}\nafter\n` }] } } }));
+    tool_result_entry: { type: "message", message: { role: "toolResult", content: [{ type: "text", text: `before\n${historicalFact}\nafter\n${"fixture history\n".repeat(300000)}` }] } } }));
   const historicalDigest = digest(historical);
   const historicalPrefix = join(process.env.QWEN_PI_TOOL_TURN_ARCHIVE_ROOT, "sha256", historicalDigest.slice(0, 2));
   await mkdir(historicalPrefix, { recursive: true, mode: 0o700 });

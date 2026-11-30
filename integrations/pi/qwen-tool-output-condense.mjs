@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { parentPort, Worker, workerData } from "node:worker_threads";
 import { canonicalToolName, toolNamesMatch } from "./qwen-tool-names.mjs";
 
 const TARGET_PROVIDER = "qwen-r9700";
@@ -52,7 +53,9 @@ const SIGNAL_PATTERNS = {
 };
 const MAX_LINE_CHARACTERS = 180;
 const MAX_SIGNAL_SCAN_CHARACTERS = 16 * 1024;
+const BACKGROUND_ARCHIVE_BYTES = 256 * 1024;
 const GUIDANCE_MARKER = "Qwen bounded tool-output discipline:";
+const BATCH_GUIDANCE = "qwen-independent-tool-batching-v1";
 
 // Keep ordinary, decision-relevant tool results inline. The former 1.5 KiB
 // budget archived small source excerpts and immediately forced extra model
@@ -95,8 +98,7 @@ function configuredMaxBytes() {
         : DEFAULT_MAX_CONTEXT_BYTES;
 }
 
-function outputDirectory() {
-    const configured = process.env[OUTPUT_DIR_ENV] ?? DEFAULT_OUTPUT_DIR;
+function outputDirectory(configured = DEFAULT_OUTPUT_DIR) {
     if (typeof configured !== "string" || !isAbsolute(configured)) {
         throw new Error(`${OUTPUT_DIR_ENV} must name an absolute archive root`);
     }
@@ -255,10 +257,9 @@ function recoverInterruptedArchive(path, digest, bytes, prefixDirectory) {
     authenticateArchive(path, digest, bytes);
 }
 
-function retainText(text) {
+function retainText(text, root) {
     const data = Buffer.from(text, "utf8");
     const digest = sha256(data);
-    const root = outputDirectory();
     const algorithmDirectory = join(root, "sha256");
     const prefixDirectory = join(algorithmDirectory, digest.slice(0, 2));
     ensureDirectory(root);
@@ -492,7 +493,9 @@ export function buildCondensedSummary(
     maxBytes,
 ) {
     const duration = Number.isFinite(durationMs) ? `${(durationMs / 1000).toFixed(2)} s` : "unavailable";
-    const mandatoryMetadata = [
+    // Keep the original excerpt budget. Shortening the header should remove
+    // tokens from subsequent prefill without changing the selected evidence.
+    const previousHeader = [
         `[${toolName} output condensed for model context]`,
         `Record schema: ${LIVE_ARCHIVE_SCHEMA}`,
         `Exit status: ${status}`,
@@ -503,12 +506,16 @@ export function buildCondensedSummary(
         `Do not infer omitted content. Before depending on it, call ${REHYDRATE_TOOL_NAME} with this SHA-256 and a literal pattern or tight start_line/end_line range.`,
     ].join("\n");
     const durationLine = `Duration: ${duration}`;
-    const metadata =
-        encodedBytes(`${mandatoryMetadata}\n${durationLine}`) + 230 + 8 <= maxBytes
-            ? `${mandatoryMetadata}\n${durationLine}`
-            : mandatoryMetadata;
+    const previousBytes = encodedBytes(previousHeader);
+    const withDuration = previousBytes + 1 + encodedBytes(durationLine);
+    const reservedHeaderBytes = withDuration + 230 + 8 <= maxBytes ? withDuration : previousBytes;
+    const metadata = [
+        `[${toolName} output condensed for model context]`,
+        `Exit status: ${status} · ${inspection.lines} lines / ${inspection.bytes} bytes · ${duration}`,
+        `For omitted lines use ${REHYDRATE_TOOL_NAME}(sha256="${archive.sha256}").`,
+    ].join("\n");
     const separatorBytes = encodedBytes("\n\n") * 4;
-    const remaining = maxBytes - encodedBytes(metadata) - separatorBytes;
+    const remaining = maxBytes - Math.max(encodedBytes(metadata), reservedHeaderBytes) - separatorBytes;
     if (remaining < 220) {
         throw new Error(`configured condensation budget is too small for authenticated metadata and tail: ${maxBytes}`);
     }
@@ -546,22 +553,147 @@ function textContent(content) {
     return content.map((block) => String(block.text ?? "")).join("\n");
 }
 
+function condenseResult({ event, contentText, startedAt, maxBytes, archiveRoot }) {
+    const readStartedAt = monotonicNow();
+    const exactText = retainedBashText(event, contentText);
+    const bytes = Buffer.byteLength(exactText, "utf8");
+    if (bytes <= maxBytes) return undefined;
+    const inspectStartedAt = monotonicNow();
+    const inspection = inspectText(exactText, bytes);
+    const archiveStartedAt = monotonicNow();
+    const archive = retainText(exactText, outputDirectory(archiveRoot));
+    const summaryStartedAt = monotonicNow();
+    const summary = buildCondensedSummary({
+        archive,
+        durationMs: startedAt === undefined ? undefined : Math.max(0, summaryStartedAt - startedAt),
+        inspection,
+        status: statusFor(event, contentText),
+        toolName: event.toolName,
+    }, maxBytes);
+    return { archive, summary, timing: {
+        readFullResultMs: inspectStartedAt - readStartedAt,
+        inspectMs: archiveStartedAt - inspectStartedAt,
+        writeArchiveMs: summaryStartedAt - archiveStartedAt,
+        summaryMs: monotonicNow() - summaryStartedAt,
+        archivedBytes: archive.bytes,
+    } };
+}
+
+if (workerData?.qwenToolArchive === true && parentPort) {
+    parentPort.on("message", ({ id, request }) => {
+        try {
+            parentPort.postMessage({ id, result: condenseResult(request) });
+        } catch (error) {
+            parentPort.postMessage({ id, error: String(error?.message ?? error) });
+        }
+    });
+}
+
+function archiveWorker() {
+    let worker;
+    let nextId = 0;
+    let closing = false;
+    const pending = new Map();
+    const settleIdle = () => {
+        if (!worker || pending.size) return;
+        if (closing) {
+            const current = worker;
+            worker = undefined;
+            void current.terminate();
+        } else worker.unref();
+    };
+    const ensureWorker = () => {
+        closing = false;
+        if (!worker) {
+            const modulePath = import.meta.url;
+            const current = new Worker(modulePath.startsWith("file:") ? new URL(modulePath) : modulePath, {
+                execArgv: [], workerData: { qwenToolArchive: true },
+            });
+            worker = current;
+            const retire = (error) => {
+                if (worker !== current) return;
+                worker = undefined;
+                for (const job of pending.values()) job.reject(error);
+                pending.clear();
+            };
+            current.on("error", retire);
+            current.on("exit", (code) => retire(new Error(`tool archive worker exited (${code})`)));
+            current.on("message", ({ id, result, error }) => {
+                const job = pending.get(id);
+                if (!job || worker !== current) return;
+                pending.delete(id);
+                if (error === undefined) job.resolve(result);
+                else job.reject(new Error(error));
+                settleIdle();
+            });
+            current.unref();
+        }
+        return worker;
+    };
+    const run = (request) => new Promise((resolve, reject) => {
+        const current = ensureWorker();
+        const id = ++nextId;
+        current.ref();
+        pending.set(id, { resolve, reject });
+        try {
+            current.postMessage({ id, request });
+        } catch (error) {
+            pending.delete(id);
+            settleIdle();
+            reject(error);
+        }
+    });
+    return {
+        run,
+        warm() {
+            try { ensureWorker(); } catch { /* Retry construction if a result requires it. */ }
+        },
+        close() { closing = true; settleIdle(); },
+    };
+}
+
+export function toolOutputGuidedPrompt(systemPrompt, ctx) {
+    if (
+        process.env[FIXED_SLOT_RESUME_ENV] === "1" ||
+        ctx?.model?.provider !== TARGET_PROVIDER ||
+        systemPrompt.includes(GUIDANCE_MARKER)
+    ) {
+        return systemPrompt;
+    }
+    return `${systemPrompt}\n\n${TOOL_OUTPUT_GUIDANCE}`;
+}
+
+export function batchGuidanceMessage(ctx) {
+    if (ctx?.model?.provider !== TARGET_PROVIDER || process.env[FIXED_SLOT_RESUME_ENV] === "1") return;
+    const entries = ctx.sessionManager?.buildContextEntries?.();
+    if (!entries || entries.some((entry) => entry.type === "custom_message" && entry.customType === BATCH_GUIDANCE)) return;
+    // Appending alongside the next request preserves the existing system prefix.
+    return {
+        customType: BATCH_GUIDANCE, display: false,
+        content: "Tool-use guidance for the user's task above: send independent read_file, search_file_contents, find_files, or list_directory calls together in one response. Wait for dependent results and preserve the required order of operations with side effects.",
+    };
+}
+
 export default function qwenToolOutputCondense(pi) {
+    const condenseInBackground = archiveWorker();
     const started = new Map();
 
     pi.on("before_agent_start", (event, ctx) => {
-        if (
-            process.env[FIXED_SLOT_RESUME_ENV] === "1" ||
-            ctx?.model?.provider !== TARGET_PROVIDER ||
-            event.systemPrompt.includes(GUIDANCE_MARKER)
-        ) {
-            return undefined;
-        }
-        return { systemPrompt: `${event.systemPrompt}\n\n${TOOL_OUTPUT_GUIDANCE}` };
+        const systemPrompt = toolOutputGuidedPrompt(event.systemPrompt, ctx);
+        const message = batchGuidanceMessage(ctx);
+        if (systemPrompt === event.systemPrompt && !message) return;
+        return { ...(systemPrompt === event.systemPrompt ? {} : { systemPrompt }), ...(message ? { message } : {}) };
     });
 
     pi.on("tool_execution_start", (event) => {
         started.set(event.toolCallId, monotonicNow());
+    });
+
+    pi.on("tool_execution_update", (event) => {
+        if (toolNamesMatch(event.toolName, "bash") &&
+            event.partialResult?.details?.truncation?.totalBytes >= BACKGROUND_ARCHIVE_BYTES) {
+            condenseInBackground.warm();
+        }
     });
 
     pi.on("tool_call", (event) => {
@@ -582,21 +714,17 @@ export default function qwenToolOutputCondense(pi) {
 
         try {
             const maxBytes = configuredMaxBytes();
-            const exactText = retainedBashText(event, contentText);
-            const bytes = Buffer.byteLength(exactText, "utf8");
-            if (bytes <= maxBytes) return undefined;
-            const inspection = inspectText(exactText, bytes);
-            const archive = retainText(exactText);
-            const summary = buildCondensedSummary(
-                {
-                    archive,
-                    durationMs: startedAt === undefined ? undefined : Math.max(0, monotonicNow() - startedAt),
-                    inspection,
-                    status: statusFor(event, contentText),
-                    toolName: event.toolName,
-                },
-                maxBytes,
-            );
+            const { fullOutputPath, truncation } = event.details ?? {};
+            const request = {
+                event: { toolName: event.toolName, isError: event.isError, details: { fullOutputPath, truncation } },
+                contentText, startedAt, maxBytes, archiveRoot: process.env[OUTPUT_DIR_ENV],
+            };
+            const large = Buffer.byteLength(contentText, "utf8") >= BACKGROUND_ARCHIVE_BYTES ||
+                (toolNamesMatch(event.toolName, "bash") && truncation?.truncated === true &&
+                    truncation.totalBytes >= BACKGROUND_ARCHIVE_BYTES);
+            const result = large ? await condenseInBackground.run(request) : condenseResult(request);
+            if (!result) return undefined;
+            const { archive, summary, timing } = result;
             const details = {
                 ...(event.details ?? {}),
                 fullOutputPath: archive.path,
@@ -608,6 +736,9 @@ export default function qwenToolOutputCondense(pi) {
                     sha256: archive.sha256,
                 },
             };
+            Object.defineProperty(details, Symbol.for("qwen-r9700:tool-cycle-archive:v1"), {
+                value: Object.freeze(timing),
+            });
             return { content: [{ type: "text", text: summary }], details };
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -617,5 +748,8 @@ export default function qwenToolOutputCondense(pi) {
     });
 
     pi.on("agent_settled", () => started.clear());
-    pi.on("session_shutdown", () => started.clear());
+    pi.on("session_shutdown", () => {
+        started.clear();
+        condenseInBackground.close();
+    });
 }

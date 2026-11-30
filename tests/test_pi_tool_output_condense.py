@@ -147,11 +147,11 @@ const large = await handlers.get("tool_result")({{
 const summary = large.content[0].text;
 if (Buffer.byteLength(summary, "utf8") > DEFAULT_MAX_CONTEXT_BYTES) process.exit(13);
 if (!summary.includes("Exit status: 0")) process.exit(14);
-if (!summary.includes("Duration: 1.75 s")) process.exit(15);
-if (!summary.includes("Original size: 180 lines")) process.exit(16);
+if (!summary.includes("1.75 s")) process.exit(15);
+if (!summary.includes("180 lines")) process.exit(16);
 if (!summary.includes("WARNING: bounded diagnostic marker")) process.exit(17);
 if (!summary.includes("1: line-001") || !summary.includes("180: line-180")) process.exit(18);
-const retained = summary.match(/Content-addressed archive: (.+)/)?.[1];
+const retained = large.details.qwenToolResultArchive.path;
 if (!retained || readFileSync(retained, "utf8") !== fullText) process.exit(19);
 const retainedStat = statSync(retained);
 if ((retainedStat.mode & 0o777) !== 0o400 || retainedStat.nlink !== 1) process.exit(20);
@@ -161,14 +161,14 @@ if (!retained.endsWith(`/sha256/${{retainedSha.slice(0, 2)}}/${{retainedSha}}.tx
   process.exit(28);
 }}
 if (large.details.qwenToolResultArchive.sha256 !== retainedSha) process.exit(29);
-if (!summary.includes(`Archive SHA-256: ${{retainedSha}}`)) process.exit(30);
-if (!summary.includes("literal pattern or tight start_line/end_line range")) process.exit(31);
-if (!summary.includes("Do not infer omitted content")) process.exit(40);
+if (summary.split(retainedSha).length !== 2) process.exit(30);
+if (!summary.includes(`rehydrate_tool_result(sha256="${{retainedSha}}")`)) process.exit(31);
+if (summary.includes(retained)) process.exit(40);
 
 const preview = await rehydrateDefinition.execute("preview", {{ sha256: retainedSha }});
 const previewText = preview.content[0].text;
 if (Buffer.byteLength(previewText, "utf8") > DEFAULT_MAX_CONTEXT_BYTES) process.exit(45);
-if (!previewText.includes(`Archive path: ${{retained}}`)) process.exit(46);
+if (previewText.includes(retained)) process.exit(46);
 if (!previewText.includes("digest-only preview (first 12 lines maximum)")) process.exit(47);
 if (preview.details.archivePath !== retained || preview.details.selectedLines.length !== 12) {{
   process.exit(48);
@@ -208,7 +208,7 @@ const targeted = await rehydrateDefinition.execute("targeted", {{
 if (Buffer.byteLength(targeted.content[0].text, "utf8") <= DEFAULT_MAX_CONTEXT_BYTES) {{
   process.exit(51);
 }}
-if (!targeted.content[0].text.includes("Selection mode: explicit targeted retrieval")) {{
+if (targeted.details.returnedLines.length !== 180 || targeted.content[0].text.includes(retained)) {{
   process.exit(52);
 }}
 for (const toolName of ["qwen_rehydrate_tool_turn", "read_archived_tool_result", "rehydrate_tool_result"]) {{
@@ -294,7 +294,7 @@ const fromPiPath = await handlers.get("tool_result")({{
   isError: true,
 }});
 const piSummary = fromPiPath.content[0].text;
-if (!piSummary.includes("Original size: 2500 lines")) process.exit(22);
+if (!piSummary.includes("2500 lines")) process.exit(22);
 if (!piSummary.includes("ERROR: original retained failure")) process.exit(23);
 if (piSummary.includes(piRetained)) process.exit(24);
 if (!piSummary.includes("Exit status: 7")) process.exit(25);
@@ -396,7 +396,7 @@ if (!minimum.includes("Tail (guaranteed):")) {{
   throw new Error("minimum summary omitted tail section");
 }}
 if (!minimum.includes("FINAL-SENTINEL")) throw new Error("minimum summary omitted final line");
-if (!minimum.includes("Archive SHA-256: " + "a".repeat(64))) {{
+if (!minimum.includes('rehydrate_tool_result(sha256="' + "a".repeat(64) + '")')) {{
   throw new Error("minimum summary omitted digest");
 }}
 """
@@ -565,7 +565,7 @@ import condense from {json.dumps(EXTENSION.as_uri())};
 const handlers = new Map();
 condense({{ on: (name, handler) => handlers.set(name, handler) }});
 for (const ending of ["", "\\n", "\\n\\n"]) {{
-  const original = Array.from({{ length: 3000 }}, (_, index) => `sdk-original-${{index}} ${{"x".repeat(40)}}`).join("\\n") + ending;
+  const original = Array.from({{ length: 6000 }}, (_, index) => `sdk-original-${{index}} ${{"x".repeat(40)}}`).join("\\n") + ending;
   const bash = createBashToolDefinition({json.dumps(str(tmp_path))}, {{ operations: {{
     async exec(_command, _cwd, {{ onData }}) {{ onData(Buffer.from(original)); return {{ exitCode: 0 }}; }},
   }} }});
@@ -575,7 +575,14 @@ for (const ending of ["", "\\n", "\\n\\n"]) {{
     assert.equal(result.details.truncation.truncated, true);
     for (const toolName of ["bash", "run_shell_command"]) {{
       const event = {{ toolName, toolCallId: "synthetic", content: result.content, details: result.details, isError: false }};
-      const condensed = await handlers.get("tool_result")(event);
+      await handlers.get("tool_execution_start")(event);
+      const processing = handlers.get("tool_result")(event);
+      let finished = false;
+      processing.then(() => {{ finished = true; }});
+      await new Promise(setImmediate);
+      assert.equal(finished, false, "a large result yields the Pi event loop while the archive is prepared");
+      const condensed = await processing;
+      assert.match(condensed.content[0].text, /[0-9]+[.][0-9]+ s/);
       assert.equal(readFileSync(condensed.details.fullOutputPath, "utf8"), original, "actual Bash metadata recovers the complete output");
       assert.equal(readFileSync(sourcePath, "utf8"), original, "original Pi retained output is unchanged");
       const failed = await handlers.get("tool_result")({{ ...event, content: [{{ type: "text", text: result.content[0].text + "\\n\\nCommand exited with code 7" }}], isError: true }});

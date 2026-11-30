@@ -25,7 +25,7 @@ function fixture(t, body, historical = false) {
   const path = join(directory, `${digest}.${historical ? "json" : "txt"}`);
   writeFileSync(path, data, { mode: 0o400 });
   let tool;
-  rehydrate({ registerTool(value) { tool = value; } });
+  rehydrate({ registerTool(value) { tool = value; }, on(event, fn) { if (event === "session_shutdown") t.after(fn); } });
   return { root, digest, directory, path, tool, data, call: (params = {}, signal) => tool.execute("fixture-call", { sha256: digest, ...params }, signal) };
 }
 
@@ -127,6 +127,40 @@ test("pre-cancelled retrieval does not touch the archive", async (t) => {
   const f = fixture(t, "untouched evidence\n");
   const controller = new AbortController(); controller.abort();
   await assert.rejects(f.call({}, controller.signal), /cancelled/);
+  assert.equal(readFileSync(f.path, "utf8"), f.data);
+});
+
+test("large reads yield to Pi, preserve Unicode matches, and authenticate every retrieval", async (t) => {
+  const lines = Array(320000).fill("synthetic ASCII filler row");
+  lines[9200] = "ASCII-NEEDLE";
+  lines[9500] = "Lowercase Kelvin sign K matches an ASCII k";
+  const f = fixture(t, lines.join("\n"));
+  let completed = false;
+  const first = f.call({ pattern: "ascii-needle", context: 0 }).then((result) => {
+    completed = true;
+    return result;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(completed, false);
+  assert.deepEqual((await first).details.returnedLines, [9201]);
+  assert.deepEqual((await f.call({ pattern: "sign k matches", context: 0 })).details.selectedLines, [9501]);
+  chmodSync(f.path, 0o600);
+  writeFileSync(f.path, f.data.replace("ASCII-NEEDLE", "FAKE--NEEDLE"));
+  chmodSync(f.path, 0o400);
+  await assert.rejects(f.call({ start_line: 1, end_line: 1 }), /SHA-256 mismatch/);
+});
+
+test("cancelling active and queued archive reads leaves the following read usable", async (t) => {
+  const f = fixture(t, "ASCII synthetic line\n".repeat(440000));
+  const active = new AbortController(), queued = new AbortController();
+  const aborted = assert.rejects(f.call({ pattern: "absent" }, active.signal), /cancelled/);
+  const removed = assert.rejects(f.call({ pattern: "unused" }, queued.signal), /cancelled/);
+  const next = f.call({ start_line: 2, end_line: 2 });
+  await new Promise((resolve) => setImmediate(resolve));
+  queued.abort();
+  active.abort();
+  await Promise.all([aborted, removed]);
+  assert.deepEqual((await next).details.returnedLines, [2]);
   assert.equal(readFileSync(f.path, "utf8"), f.data);
 });
 
