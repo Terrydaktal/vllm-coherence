@@ -10,8 +10,8 @@ const root = process.env.QWEN_TEST_PI_ROOT ??
   join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
 const installed = existsSync(join(root, "pi-tui/dist/index.js"));
 const renderChunks = Symbol.for("pi.tui.renderChunks");
+const load = (name) => import(pathToFileURL(join(root, name)));
 const modules = async () => {
-  const load = (name) => import(pathToFileURL(join(root, name)));
   const { initTheme, getMarkdownTheme, theme } = await load(
     "pi-coding-agent/dist/modes/interactive/theme/theme.js",
   );
