@@ -1138,6 +1138,41 @@ def with_window_relative_stream_limit(patch: FilePatch) -> FilePatch:
 PATCHES += tuple(with_window_relative_stream_limit(patch) for patch in STREAM_COMPACTION_PATCHES)
 
 
+PATCHES += (
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
+        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
+        old=b"    _bindExtensionCore(runner) {\n",
+        new=b"""    _bindExtensionCore(runner) {
+        runner.getQwenToolSettingsFn = () => ({
+            autoResizeImages: this.settingsManager.getImageAutoResize(),
+            commandPrefix: this.settingsManager.getShellCommandPrefix(),
+            shellPath: this.settingsManager.getShellPath(),
+            defaultTools: this.settingsManager.getDefaultTools(),
+        });
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/runner.js",
+        preimage_sha256="b39d59b8f86693b9aca15f13e14f367fce9a0ad8ed7ce9ad17950906f226951d",
+        old=b"""            get cwd() {
+                runner.assertActive();
+                return runner.cwd;
+            },
+""",
+        new=b"""            get cwd() {
+                runner.assertActive();
+                return runner.cwd;
+            },
+            getQwenToolSettings: () => {
+                runner.assertActive();
+                return runner.getQwenToolSettingsFn?.();
+            },
+""",
+    ),
+)
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 

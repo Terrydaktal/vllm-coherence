@@ -1,7 +1,7 @@
 import {
   createReadToolDefinition, createBashToolDefinition, createEditToolDefinition,
   createWriteToolDefinition, createGrepToolDefinition, createFindToolDefinition,
-  createLsToolDefinition, getAgentDir, SettingsManager, DEFAULT_MAX_BYTES, truncateHead, truncateLine, formatSize, type ExtensionAPI,
+  createLsToolDefinition, getAgentDir, SettingsManager, DEFAULT_MAX_BYTES, truncateHead, truncateLine, formatSize, type ExtensionAPI, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -12,6 +12,21 @@ import { readIndexedTextPage } from "./qwen-indexed-read.mjs";
 import { findPaths, searchContents, searchExecutable } from "./qwen-dedicated-search.mjs";
 
 const searchFormatting = { DEFAULT_MAX_BYTES, truncateHead, truncateLine, formatSize };
+
+type ToolSettings = {
+  autoResizeImages: boolean;
+  commandPrefix?: string;
+  shellPath?: string;
+  defaultTools?: string[];
+};
+function toolSettings(ctx: ExtensionContext & { getQwenToolSettings?: () => ToolSettings | undefined }): ToolSettings {
+  const current = ctx.getQwenToolSettings?.();
+  if (current) return current;
+  // Compatibility with SDKs that do not expose the running session's settings.
+  const settings = SettingsManager.create(ctx.cwd, process.env.PI_CODING_AGENT_DIR, { projectTrusted: ctx.isProjectTrusted() });
+  return { autoResizeImages: settings.getImageAutoResize(), commandPrefix: settings.getShellCommandPrefix(),
+    shellPath: settings.getShellPath(), defaultTools: settings.getDefaultTools() };
+}
 
 const namedGuidance = (text: string) => text.replace(/\b(read|bash|edit|write|grep|find|ls)\b/g, canonicalToolName);
 const filenameSearch = (definition, cwd: string) => {
@@ -62,14 +77,12 @@ export default function namedTools(pi: ExtensionAPI) {
           const binary = searchExecutable(find ? "fd" : "rg", getAgentDir());
           if (binary) return (find ? findPaths : searchContents)(binary, params, ctx.cwd, signal, searchFormatting);
         }
-        // Honor persisted Pi shell/image options just as native tools do. Read
-        // on invocation so /settings changes are not stranded in this delegate.
-        const settings = ["read", "bash"].includes(definition.name)
-          ? SettingsManager.create(ctx.cwd, process.env.PI_CODING_AGENT_DIR, { projectTrusted: ctx.isProjectTrusted() }) : undefined;
-        const options = definition.name === "read" ? { autoResizeImages: settings!.getImageAutoResize() }
-          : definition.name === "bash" ? { commandPrefix: settings!.getShellCommandPrefix(), shellPath: settings!.getShellPath(),
+        // The session applies /settings immediately and reloads external edits on /reload.
+        const settings = ["read", "bash"].includes(definition.name) ? toolSettings(ctx) : undefined;
+        const options = definition.name === "read" ? { autoResizeImages: settings!.autoResizeImages }
+          : definition.name === "bash" ? { commandPrefix: settings!.commandPrefix, shellPath: settings!.shellPath,
               spawnHook: ctx.model?.provider === "qwen-r9700"
-                ? (context) => withSearchWrappers(context, settings!.getShellPath()) : undefined } : undefined;
+                ? (context) => withSearchWrappers(context, settings!.shellPath) : undefined } : undefined;
         const native = createDefinition(ctx.cwd, options);
         const delegate = definition.name === "grep" ? filenameSearch(native, ctx.cwd) : native;
         return delegate.execute(id, params, signal, onUpdate, ctx);
@@ -80,8 +93,7 @@ export default function namedTools(pi: ExtensionAPI) {
     // Respect explicit CLI tool disabling. Otherwise migrate old native defaults
     // that the launcher has removed from the registry before extension startup.
     const disabledDefaults = process.argv.some((arg) => ["--no-tools", "-nt", "--no-builtin-tools", "-nbt"].includes(arg));
-    const defaults = disabledDefaults ? [] : SettingsManager.create(ctx.cwd, process.env.PI_CODING_AGENT_DIR,
-      { projectTrusted: ctx.isProjectTrusted() }).getDefaultTools() ?? ["read", "bash", "edit", "write"];
+    const defaults = disabledDefaults ? [] : toolSettings(ctx).defaultTools ?? ["read", "bash", "edit", "write"];
     activateCanonicalTools(pi, defaults);
   });
   pi.on("session_switch", async () => activateCanonicalTools(pi));

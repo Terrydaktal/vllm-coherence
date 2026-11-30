@@ -143,6 +143,19 @@ test("installed Pi exposes canonical tools and preserves native execution and hi
     assert.match(textOf(await invoke("run_shell_command", { command: "grep -r -E 'gamma|alpha' fixtures", timeout: 20 })), /gamma/);
   });
 
+  await t.test("a locked settings file cannot discard the running shell prefix", async () => {
+    const lock = join(agentDir, "settings.json.lock");
+    await settingsManager.flush();
+    await mkdir(lock);
+    try {
+      assert.equal(textOf(await invoke("run_shell_command", { command: 'printf "%s" "$SDK_PREFIX_MARKER"' })).trim(),
+        "updated-persisted-settings");
+      assert.match(textOf(await invoke("read_file", { path: "fixtures/input.txt" })), /alpha\ngamma/);
+    } finally {
+      await rm(lock, { recursive: true, force: true });
+    }
+  });
+
   await t.test("canonical write/edit delegates share native SDK serialization and queued cancellation", async () => {
     const path = join(cwd, "shared-queue.txt");
     await writeFile(path, "before\n");
