@@ -67,15 +67,14 @@ def endpoint_ready(port, context_window=None):
             return None
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    for route in ("/health", "/v1/models"):
+    header = "x-qwen-verify-readiness"
+    for route in ("/v1/models", "/health"):
         try:
-            with opener.open(
-                f"http://127.0.0.1:{port}{route}", timeout=0.8
-            ) as response:
-                if (
-                    response.status != 200
-                    or response.url != f"http://127.0.0.1:{port}{route}"
-                ):
+            url = f"http://127.0.0.1:{port}{route}"
+            headers = {header: "1"} if route == "/v1/models" else {}
+            request = urllib.request.Request(url, headers=headers)
+            with opener.open(request, timeout=0.8) as response:
+                if response.status != 200 or response.url != url:
                     return False
                 data = response.read(65537)
                 if len(data) > 65536:
@@ -88,10 +87,15 @@ def endpoint_ready(port, context_window=None):
                         or len(models) != 1
                         or not isinstance(models[0], dict)
                         or models[0].get("id") != MODEL
-                        or (context_window is not None
-                            and models[0].get("max_model_len") not in (None, context_window))
+                        or (
+                            context_window is not None
+                            and models[0].get("max_model_len")
+                            not in (None, context_window)
+                        )
                     ):
                         return False
+                    if response.headers.get(header) == "1":
+                        return True
         except (OSError, ValueError, urllib.error.URLError):
             return False
     return True

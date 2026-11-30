@@ -133,18 +133,25 @@ export async function requireRadianceConnection(model, { signal, fetcher = fetch
       requireReady(record);
       const requestSignal = AbortSignal.any([waitSignal, AbortSignal.timeout(2000)]);
       const options = { method: "GET", signal: requestSignal, redirect: "error" };
-      stage = "health";
-      const response = await fetcher(`${url.origin}/health`, options);
-      await response.body?.cancel();
-      if (!response.ok) throw unavailable("api_unhealthy", `health probe returned HTTP ${response.status}`, response.status >= 500 || response.status === 429);
       stage = "models";
-      const models = await boundedModels(await fetcher(`${url.origin}/v1/models`, options));
+      const verificationHeader = "x-qwen-verify-readiness";
+      const modelsResponse = await fetcher(`${url.origin}/v1/models`, {
+        ...options, headers: { [verificationHeader]: "1" },
+      });
+      const readinessVerified = modelsResponse.headers.get(verificationHeader) === "1";
+      const models = await boundedModels(modelsResponse);
       if (!Array.isArray(models?.data) || models.data.length !== 1 || models.data[0]?.id !== model.id) {
         throw unavailable("model_mismatch", "the expected backend model was not returned");
       }
       const observedWindow = models.data[0].max_model_len;
       if (observedWindow != null && Number.isSafeInteger(model.contextWindow) && observedWindow !== model.contextWindow) {
         throw unavailable("model_context_mismatch", "the backend context window changed; reopen Pi to load the pinned model profile");
+      }
+      if (!readinessVerified) {
+        stage = "health";
+        const response = await fetcher(`${url.origin}/health`, options);
+        await response.body?.cancel();
+        if (!response.ok) throw unavailable("api_unhealthy", `health probe returned HTTP ${response.status}`, response.status >= 500 || response.status === 429);
       }
       // A stop or supervisor replacement during probes invalidates admission.
       stage = "receipt";

@@ -175,7 +175,7 @@ test("admission reopens an atomically replaced heartbeat before probing or sendi
   assert.deepEqual(await stream(model, {}), { messages: ["synthetic continuation"] });
   assert.equal(retry.sleeps.length, 1);
   assert.equal(opens, 3, "replaced inode, fresh admission read, and final authenticated recheck");
-  assert.deepEqual(requests, ["http://127.0.0.1:8012/health", "http://127.0.0.1:8012/v1/models", "POST synthetic continuation"]);
+  assert.deepEqual(requests, ["http://127.0.0.1:8012/v1/models", "http://127.0.0.1:8012/health", "POST synthetic continuation"]);
 });
 
 test("admission probes contain no chat body and recheck state before allowing generation", async (t) => {
@@ -193,7 +193,7 @@ test("admission probes contain no chat body and recheck state before allowing ge
   assert.deepEqual(requests, []);
   await write();
   await requireRadianceConnection(model, { path, fetcher });
-  assert.deepEqual(requests, ["http://127.0.0.1:8012/health", "http://127.0.0.1:8012/v1/models"]);
+  assert.deepEqual(requests, ["http://127.0.0.1:8012/v1/models", "http://127.0.0.1:8012/health"]);
   requests.length = 0;
   await assert.rejects(requireRadianceConnection({ ...model, baseUrl: "http://127.0.0.1:8013/v1" }, { path, fetcher }),
     { code: "QWEN_BACKEND_CONNECTION_UNAVAILABLE", reason: "mismatched_endpoint", retryable: false });
@@ -214,6 +214,23 @@ test("admission probes contain no chat body and recheck state before allowing ge
   await assert.rejects(requireRadianceConnection(model, { path, fetcher, signal: controller.signal }), /cancel fixture/);
 });
 
+test("an attested model response combines both checks and still rechecks the receipt", async (t) => {
+  const { path, write } = await fixture(t);
+  for (const stopped of [false, true]) {
+    const requests = [];
+    const fetcher = async (url, options) => {
+      requests.push(new URL(url).pathname);
+      assert.deepEqual(options.headers, { "x-qwen-verify-readiness": "1" });
+      if (stopped) await write({ state: "offline", failure_kind: "backend_stopped" });
+      return Response.json({ data: [{ id: MODEL }] }, { headers: options.headers });
+    };
+    const ready = requireRadianceConnection(model, { path, fetcher });
+    if (stopped) await assert.rejects(ready, /Backend offline/);
+    else await ready;
+    assert.deepEqual(requests, ["/v1/models"]);
+  }
+});
+
 for (const kind of ["stale heartbeat", "missing receipt", "pending readiness", "failed health sample"]) {
   test(`admission recovers from ${kind} without sending a chat body`, async (t) => {
     const { path, write } = await fixture(t);
@@ -228,7 +245,7 @@ for (const kind of ["stale heartbeat", "missing receipt", "pending readiness", "
     });
     await requireRadianceConnection(model, { ...retry.options, fetcher: metadataProbe(requests) });
     assert.equal(retry.sleeps.length, 1);
-    assert.deepEqual(requests, ["http://127.0.0.1:8012/health", "http://127.0.0.1:8012/v1/models"]);
+    assert.deepEqual(requests, ["http://127.0.0.1:8012/v1/models", "http://127.0.0.1:8012/health"]);
   });
 }
 
@@ -251,7 +268,7 @@ for (const kind of ["network timeout", "unhealthy API"]) {
     };
     await requireRadianceConnection(model, { ...retry.options, fetcher });
     assert.equal(retry.sleeps.length, 1);
-    assert.deepEqual(requests, ["http://127.0.0.1:8012/health", "http://127.0.0.1:8012/health", "http://127.0.0.1:8012/v1/models"]);
+    assert.deepEqual(requests, ["http://127.0.0.1:8012/v1/models", "http://127.0.0.1:8012/v1/models", "http://127.0.0.1:8012/health"]);
   });
 }
 
@@ -326,7 +343,7 @@ test("invalid endpoints, unexpected models and malformed model metadata are term
         typeof models === "string" ? new Response(models) : Response.json(models);
     } }), { code: "QWEN_BACKEND_CONNECTION_UNAVAILABLE", retryable: false });
     assert.deepEqual(retry.sleeps, []);
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 1);
   }
 });
 
@@ -368,7 +385,7 @@ test("provider never posts a continuation before transient readiness has recover
   }), (selected, options) => requireRadianceConnection(selected, { ...options, ...retry.options, fetcher: metadata }));
   const payload = await stream(model, {});
   assert.equal(retry.sleeps.length, 1);
-  assert.deepEqual(requests, ["http://127.0.0.1:8012/health", "http://127.0.0.1:8012/v1/models", "POST synthetic chat"]);
+  assert.deepEqual(requests, ["http://127.0.0.1:8012/v1/models", "http://127.0.0.1:8012/health", "POST synthetic chat"]);
   assert.deepEqual(payload, { messages: ["synthetic private body"] });
 });
 
