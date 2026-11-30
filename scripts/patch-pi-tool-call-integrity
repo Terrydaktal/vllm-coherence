@@ -457,6 +457,42 @@ TOOL_CYCLE_PROVIDER_PATCHES = (
 TRANSPORT_PATCHES += TOOL_CYCLE_PROVIDER_PATCHES
 PATCHES += TOOL_CYCLE_PROVIDER_PATCHES
 
+TOOL_ARGUMENT_PREVIEW = FilePatch(
+    relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+    preimage_sha256="5f389e95fd57b1932ed7edf5a4820baa29440312e9a4849861b42a8898c7f02c",
+    old=b"""                                const parseStartedAt = transport?.clock();
+                                try {
+                                    if (toolCall.function?.arguments) {
+                                        delta = toolCall.function.arguments;
+                                        block.partialArgs = (block.partialArgs ?? "") + toolCall.function.arguments;
+                                        block.arguments = parseStreamingJson(block.partialArgs);
+                                    }
+""",
+    new=b"""                                let parseStartedAt = transport?.clock();
+                                try {
+                                    if (toolCall.function?.arguments) {
+                                        delta = toolCall.function.arguments;
+                                        block.partialArgs = (block.partialArgs ?? "") + toolCall.function.arguments;
+                                        // Keep every raw delta and validate the complete arguments in finishBlock.
+                                        if (!transport || transport.previewToolArguments(block, parseStartedAt)) {
+                                            block.arguments = parseStreamingJson(block.partialArgs);
+                                        } else {
+                                            parseStartedAt = undefined;
+                                        }
+                                    }
+""",
+)
+TOOL_ARGUMENT_PREVIEW_TIMING = FilePatch(
+    relative_path=TOOL_ARGUMENT_PREVIEW.relative_path,
+    preimage_sha256="de46472006ea6492d0d2db52ca6867aa48bc50a8711c52646faae28b41796cc3",
+    old=b"""                                    transport?.argumentParse(parseStartedAt);
+""",
+    new=b"""                                    if (parseStartedAt !== undefined) transport.argumentParse(parseStartedAt);
+""",
+)
+TRANSPORT_PATCHES += (TOOL_ARGUMENT_PREVIEW, TOOL_ARGUMENT_PREVIEW_TIMING)
+PATCHES += (TOOL_ARGUMENT_PREVIEW, TOOL_ARGUMENT_PREVIEW_TIMING)
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 

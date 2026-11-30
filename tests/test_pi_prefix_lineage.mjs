@@ -51,6 +51,38 @@ test("payload hooks are compared at the final wire boundary", () => {
   assert.equal(record.config_changed, true);
 });
 
+test("repeated message objects are rechecked after in-place edits and on each wire attempt", () => {
+  const args = { nested: { item: "first" } };
+  const call = { id: "call", name: "inspect", arguments: args };
+  const r = recorder({ messages: [
+    { role: "assistant", content: [{ type: "toolCall", ...call }] },
+    { role: "toolResult", toolCallId: "call", content: [{ type: "text", text: "\ud800" }] },
+  ] });
+  const data = payload([
+    { role: "assistant", content: "", tool_calls: [{ id: call.id, function: { name: call.name, arguments: args } }] },
+    { role: "tool", tool_call_id: "call", content: "\ud800" },
+  ], chat("9"));
+  r.observer.converted(data);
+  assert.equal(r.records.at(-1).equal, true);
+  args.nested.item = "second";
+  r.observer.wire(data);
+  assert.equal(r.records.at(-1).first_changed_message, 0);
+  assert.equal(r.records.at(-1).first_change_toolcalls_equal, false);
+  const wire = () => r.observer.fetch("http://127.0.0.1/v1/chat/completions", { body: JSON.stringify(data) });
+  wire();
+  assert.equal(r.records.at(-1).equal, true);
+  data.messages[1].content = "\ud801";
+  wire();
+  assert.equal(r.records.at(-1).first_changed_message, 1);
+  assert.equal(r.records.at(-1).first_change_text_equal, false);
+  data.messages[1].content = "\ud800";
+  data.messages[1].tool_call_id = "changed-call";
+  wire();
+  assert.equal(r.records.at(-1).equal, false);
+  assert.equal(r.records.at(-1).first_changed_message, 1);
+  assert.equal(r.records.at(-1).first_change_text_equal, true);
+});
+
 test("SDK serialization is measured separately and forwarded without modification", () => {
   const records = [], calls = [];
   const observer = createPrefixLineage({ context: { messages: [user("before")] }, emit: (record) => records.push(record),
@@ -124,6 +156,18 @@ test("missing hooks, unsupported images and truncation cannot claim complete", (
   assert.equal(truncated.records[0].truncated, true);
   assert.equal(truncated.records.at(-1).coverage_complete, false);
   assert.equal(truncated.records[1].first_changed_message, null);
+});
+
+test("exhausting the request's fingerprint budget preserves late changes and full coverage", () => {
+  const messages = [user("p".repeat(2 * 1024 * 1024)), user("q".repeat(2 * 1024 * 1024)), user("last")];
+  const r = recorder({ messages });
+  const data = payload(messages, chat("7"));
+  r.observer.converted(data);
+  r.observer.wire(data);
+  messages[2].content = "changed";
+  r.observer.fetch("http://127.0.0.1/v1/chat/completions", { body: JSON.stringify(data) });
+  assert.equal(r.records.at(-1).first_changed_message, 2);
+  assert.equal(r.records.at(-1).coverage_complete, true);
 });
 
 test("unavailable or malformed serialized bodies stay explicitly incomplete", () => {

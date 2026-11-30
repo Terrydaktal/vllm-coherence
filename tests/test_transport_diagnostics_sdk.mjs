@@ -101,6 +101,35 @@ test("installed provider reconnects before submission without duplicating the mo
   assert.doesNotMatch(JSON.stringify(result), /attemptCount|firstContent|idSha256/);
 });
 
+test("throttled tool previews preserve all raw arguments and reject incomplete JSON", installed, async (t) => {
+  const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
+  t.mock.method(performance, "now", () => 500);
+  const argumentsText = JSON.stringify({ text: "synthetic".repeat(700) });
+  for (const complete of [true, false]) {
+    const json = complete ? argumentsText : argumentsText.slice(0, -1);
+    const fragments = json.match(/.{1,256}/g);
+    const frames = fragments.map((part, index) => ({
+      id: "chatcmpl-argument-preview",
+      choices: [{ index: 0, finish_reason: index === fragments.length - 1 ? "tool_calls" : null,
+        delta: { tool_calls: [{ index: 0, id: "fixture-call", type: "function",
+          function: { name: "fixture_tool", arguments: part } }] } }],
+    }));
+    const response = frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n";
+    const result = stream(model, context, { apiKey: "synthetic", maxRetries: 0,
+      fetch: async () => new Response(response, { headers: { "Content-Type": "text/event-stream" } }) });
+    const rawDeltas = [];
+    for await (const event of result) {
+      if (event.type === "toolcall_delta") rawDeltas.push(event.delta);
+    }
+    const message = await result.result();
+    const parseTiming = message[Symbol.for("qwen-r9700:tool-cycle-provider:v1")].arguments;
+    assert.equal(rawDeltas.join(""), json);
+    assert.ok(parseTiming.incrementalCount < fragments.length);
+    assert.equal(message.stopReason, complete ? "toolUse" : "error");
+    if (complete) assert.deepEqual(message.content[0].arguments, JSON.parse(argumentsText));
+  }
+});
+
 test("Pi persists a complete tool continuation through the real extension and provider paths", installed, async (t) => {
   const { createAgentSession } = await mod("pi-coding-agent/dist/core/sdk.js");
   const { SettingsManager } = await mod("pi-coding-agent/dist/core/settings-manager.js");

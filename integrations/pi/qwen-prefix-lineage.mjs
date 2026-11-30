@@ -32,10 +32,33 @@ function stable(value) {
   return JSON.stringify(value ?? null);
 }
 function fingerprint(value) { return createHmac("sha256", KEY).update(stable(value)).digest("hex"); }
+// Hash JS code units so even distinct unpaired surrogates compare distinctly.
+// Only the keyed fingerprints survive a request.
+function stringDigest(value) { return createHmac("sha256", KEY).update(value, "utf16le").digest("hex"); }
+const EMPTY_DIGEST = stringDigest("");
+function requestFingerprints() {
+  const seen = new Map();
+  let units = 0;
+  return {
+    get(value) {
+      if (value === "") return EMPTY_DIGEST;
+      const found = seen.get(value);
+      if (found !== undefined) return found;
+      const result = stringDigest(value);
+      // Bound retained string data to 8 MiB at two bytes per code unit.
+      if (seen.size < MAX_MESSAGES * 4 && units + value.length <= 4 * 1024 * 1024) {
+        seen.set(value, result);
+        units += value.length;
+      }
+      return result;
+    },
+    clear() { seen.clear(); units = 0; },
+  };
+}
 function bytes(value) { return typeof value === "string" ? Buffer.byteLength(value) : 0; }
 function identity(value) { return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null; }
 
-function semantic(message, source) {
+function semantic(message, source, digest) {
   const role = ROLES.has(message?.role) ? message.role : "unknown";
   let content = message?.content;
   let text = typeof content === "string" ? content : "";
@@ -68,28 +91,34 @@ function semantic(message, source) {
       return { id: call.id, name: fn.name, arguments: args };
     });
   }
-  const projection = { role: role === "toolResult" ? "tool" : role,
-    text, reasoning, tools, tool_call_id: message?.toolCallId ?? message?.tool_call_id ?? null };
-  return { digest: fingerprint(projection), textDigest: fingerprint(text), reasoningDigest: fingerprint(reasoning),
-    toolsDigest: fingerprint(tools), role: projection.role, textBytes: bytes(text), reasoningBytes: bytes(reasoning),
+  const callId = message?.toolCallId ?? message?.tool_call_id ?? null;
+  // Snapshot values at every boundary. Never assume that a hook leaves a
+  // previously observed message or its nested tool arguments unchanged.
+  return { textDigest: digest(text), reasoningDigest: digest(reasoning),
+    toolsDigest: tools.length ? digest(stable(tools)) : null, callIdDigest: callId === null ? null : digest(stable(callId)),
+    role: role === "toolResult" ? "tool" : role, textBytes: bytes(text), reasoningBytes: bytes(reasoning),
     thinkingBlocks, whitespaceBlocks, unsupported };
 }
 
-function snapshot(messages, source) {
+function snapshot(messages, source, digest) {
   if (!Array.isArray(messages)) return { rows: [], total: 0, truncated: false, unsupported: true };
-  const rows = messages.slice(0, MAX_MESSAGES).map((message) => semantic(message, source));
+  const rows = messages.slice(0, MAX_MESSAGES).map((message) => semantic(message, source, digest));
   return { rows, total: messages.length, truncated: messages.length > MAX_MESSAGES,
     unsupported: rows.some((row) => row.unsupported) };
 }
-function sourceSnapshot(context) {
+function sourceSnapshot(context, digest) {
   const messages = Array.isArray(context?.messages) ? context.messages : [];
   return snapshot(typeof context?.systemPrompt === "string" && context.systemPrompt
-    ? [{ role: "system", content: context.systemPrompt }, ...messages] : messages, true);
+    ? [{ role: "system", content: context.systemPrompt }, ...messages] : messages, true, digest);
+}
+function equalRow(left, right) {
+  return left !== undefined && right !== undefined && left.role === right.role && left.callIdDigest === right.callIdDigest &&
+    left.textDigest === right.textDigest && left.reasoningDigest === right.reasoningDigest && left.toolsDigest === right.toolsDigest;
 }
 function compare(before, after) {
   const limit = Math.min(before.rows.length, after.rows.length);
-  let common = 0;
-  while (common < limit && before.rows[common].digest === after.rows[common].digest) common++;
+  const mismatch = before.rows.findIndex((row, index) => !equalRow(row, after.rows[index]));
+  const common = mismatch === -1 ? limit : mismatch;
   const equal = common === before.total && common === after.total && !before.truncated && !after.truncated;
   const left = before.rows[common], right = after.rows[common];
   const changed = common < limit || (!before.truncated && !after.truncated && before.total !== after.total);
@@ -152,8 +181,9 @@ export function prefixLineageHealth() { return { ...HEALTH, pending: pending.len
 
 export function createPrefixLineage({ context, sessionId, fetch: customFetch, emit = emitDefault, now = () => Date.now() } = {}) {
   const requestOrdinal = ++ordinal;
+  const fingerprints = requestFingerprints();
   let source;
-  try { source = sourceSnapshot(context); }
+  try { source = sourceSnapshot(context, fingerprints.get); }
   catch { source = { rows: [], total: 0, truncated: false, unsupported: true }; }
   let key = typeof sessionId === "string" && sessionId ? fingerprint(sessionId) : null;
   let chat = null, generation = null, converted, wire, configIdentity, wireConfigIdentity, responseId = null, rawResponseId = null;
@@ -171,7 +201,7 @@ export function createPrefixLineage({ context, sessionId, fetch: customFetch, em
   return {
     converted(payload) {
       try {
-        converted = snapshot(payload?.messages, false); configIdentity = config(payload); mask |= 2;
+        converted = snapshot(payload?.messages, false, fingerprints.get); configIdentity = config(payload); mask |= 2;
         const comparison = compare(source, converted);
         incomplete ||= !comparison.coverage_complete;
         write("provider_converted", comparison);
@@ -182,7 +212,7 @@ export function createPrefixLineage({ context, sessionId, fetch: customFetch, em
         chat = identity(payload?.kv_transfer_params?.qwen_chat?.id);
         generation = identity(payload?.kv_transfer_params?.qwen_chat?.generation);
         if (chat) key = fingerprint([chat, generation]);
-        wire = snapshot(payload?.messages, false); mask |= 4;
+        wire = snapshot(payload?.messages, false, fingerprints.get); mask |= 4;
         wireConfigIdentity = config(payload);
         incomplete ||= wire.truncated || wire.unsupported || !converted;
         const previous = key ? PREVIOUS.get(key) : undefined;
@@ -190,10 +220,10 @@ export function createPrefixLineage({ context, sessionId, fetch: customFetch, em
           total: Math.min(source.total, previous.source.total), rows: source.rows.slice(0, previous.source.total) }) : null;
         const nextAssistant = previous ? source.rows[previous.source.total] : null;
         write("provider_sdk_input", { ...(converted ? compare(converted, wire) : { coverage_complete: false }),
-          config_changed: configIdentity === undefined ? null : configIdentity !== config(payload),
+          config_changed: configIdentity === undefined ? null : configIdentity !== wireConfigIdentity,
           previous_available: Boolean(previous), history_equal: history?.equal ?? null,
           history_first_changed_message: history?.first_changed_message ?? null,
-          previous_output_equal: previous?.output ? nextAssistant?.digest === previous.output.digest : null,
+          previous_output_equal: previous?.output ? equalRow(nextAssistant, previous.output) : null,
           previous_output_text_equal: previous?.output && nextAssistant ? nextAssistant.textDigest === previous.output.textDigest : null,
           previous_output_reasoning_equal: previous?.output && nextAssistant ? nextAssistant.reasoningDigest === previous.output.reasoningDigest : null });
       } catch { incomplete = true; write("provider_sdk_input", { coverage_complete: false, observer_failed: true }); }
@@ -207,7 +237,7 @@ export function createPrefixLineage({ context, sessionId, fetch: customFetch, em
           write("provider_wire", { coverage_complete: false, body_unavailable: true });
         } else {
           const serialized = JSON.parse(init.body);
-          const actual = snapshot(serialized?.messages, false);
+          const actual = snapshot(serialized?.messages, false, fingerprints.get);
           mask |= 32;
           const comparison = wire ? compare(wire, actual) : { coverage_complete: false };
           incomplete ||= !comparison.coverage_complete;
@@ -215,6 +245,7 @@ export function createPrefixLineage({ context, sessionId, fetch: customFetch, em
             serialization_config_changed: wireConfigIdentity === undefined ? null : config(serialized) !== wireConfigIdentity });
         }
       } catch { incomplete = true; write("provider_wire", { coverage_complete: false, observer_failed: true }); }
+      finally { fingerprints.clear(); }
       return (customFetch ?? globalThis.fetch)(input, init);
     },
     responseId(value) {
@@ -231,7 +262,8 @@ export function createPrefixLineage({ context, sessionId, fetch: customFetch, em
       if (completed) return;
       completed = true;
       try {
-        const assembled = semantic(output, true); mask |= 16;
+        fingerprints.clear();
+        const assembled = semantic(output, true, stringDigest); mask |= 16;
         write(success ? "provider_response_assembled" : "provider_response_failed", {
           success, text_bytes: assembled.textBytes, reasoning_bytes: assembled.reasoningBytes,
           thinking_blocks: assembled.thinkingBlocks,

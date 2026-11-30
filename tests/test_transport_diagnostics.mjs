@@ -2,6 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createTransportDiagnostics, transportCauses, transportDiagnosticLines } from "../integrations/pi/qwen-transport-diagnostics.mjs";
 
+test("large tool argument previews are bounded independently for each tool", () => {
+  const capture = createTransportDiagnostics();
+  const first = { partialArgs: "a".repeat(2049) };
+  const second = { partialArgs: first.partialArgs };
+  assert.equal(capture.previewToolArguments(first, 1), true);
+  assert.equal(capture.previewToolArguments(first, 99), false);
+  assert.equal(capture.previewToolArguments(second, 99), true);
+  assert.equal(capture.previewToolArguments(first, 101), true);
+  assert.equal(capture.previewToolArguments({ partialArgs: "short" }, 102), true);
+});
+
 const timeout = () => Object.assign(new Error("private URL, authorization or request content"),
   { name: "ConnectTimeoutError", code: "UND_ERR_CONNECT_TIMEOUT" });
 const sdkTimeout = () => Object.assign(new Error("Request timed out."), { name: "APIConnectionTimeoutError" });

@@ -104,6 +104,7 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
   const started = now();
   let attempt, attemptCount = 0, retriedConnect = false;
   const failures = [];
+  const toolPreviews = new WeakMap();
   let timing;
   return {
     instrumentProvider(output, context) {
@@ -129,6 +130,12 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
           delta?.tool_calls?.length) timing.points.firstContent = milliseconds(now() - started);
     },
     clock: now,
+    previewToolArguments(block, at) {
+      const previous = toolPreviews.get(block);
+      if (block.partialArgs.length > 2048 && previous !== undefined && at - previous < 100) return false;
+      toolPreviews.set(block, at);
+      return true;
+    },
     argumentParse(since, final = false, accepted = true) {
       if (!timing) return;
       const kind = final ? "final" : "incremental";
