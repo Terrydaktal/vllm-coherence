@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -6,6 +6,10 @@ import { setTimeout as delay } from "node:timers/promises";
 // assistant JSON/model context; the renderer persists a separate custom entry.
 export const TRANSPORT_ERROR = Symbol.for("qwen-r9700:transport-error:v1");
 export const TRANSPORT_SCHEMA = "urn:qwen-r9700:transport-error:v1";
+const PROVIDER_TIMING = Symbol.for("qwen-r9700:tool-cycle-provider:v1");
+const PREPARE_TIMING = Symbol.for("qwen-r9700:tool-cycle-prepare:v1");
+const idDigest = (value) => createHash("sha256").update(value).digest("hex");
+const MAX_TIMED_ATTEMPTS = 8;
 const CODES = new Set([
   "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
   "UND_ERR_SOCKET", "UND_ERR_ABORTED", "UND_ERR_DESTROYED", "UND_ERR_CLOSED",
@@ -100,7 +104,45 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
   const started = now();
   let attempt, attemptCount = 0, retriedConnect = false;
   const failures = [];
+  let timing;
   return {
+    instrumentProvider(output, context) {
+      timing = { startedAt: started, points: {}, attempts: [], arguments: {
+        incrementalCount: 0, incrementalMs: 0, finalCount: 0, finalMs: 0, rejected: 0,
+      }, preparation: context[PREPARE_TIMING] };
+      Object.defineProperty(output, PROVIDER_TIMING, { value: timing });
+      this.mark("lineageContext");
+    },
+    bindPayload(payload) {
+      // Payload hooks often spread the object. An enumerable symbol follows
+      // that copy while remaining outside JSON and the prompt projection.
+      if (timing) Object.defineProperty(payload, PROVIDER_TIMING, { value: timing, enumerable: true });
+    },
+    mark(stage) {
+      if (timing) timing.points[stage] = milliseconds(now() - started);
+    },
+    chunk(choice) {
+      if (!timing || timing.points.firstContent !== undefined) return;
+      timing.points.firstChunk ??= milliseconds(now() - started);
+      const delta = choice?.delta;
+      if (delta?.content || delta?.reasoning_content || delta?.reasoning || delta?.reasoning_text ||
+          delta?.tool_calls?.length) timing.points.firstContent = milliseconds(now() - started);
+    },
+    clock: now,
+    argumentParse(since, final = false, accepted = true) {
+      if (!timing) return;
+      const kind = final ? "final" : "incremental";
+      timing.arguments[kind + "Count"]++;
+      timing.arguments[kind + "Ms"] += Math.max(0, now() - since);
+      if (!accepted) timing.arguments.rejected++;
+    },
+    finishProvider(output) {
+      if (!timing) return;
+      this.mark("terminal");
+      if (typeof output.responseId === "string" && output.responseId.length > 0 && output.responseId.length <= 256) {
+        timing.responseIdSha256 = idDigest(output.responseId);
+      }
+    },
     async fetch(input, init) {
       // One recorder per provider request, so concurrent chats and SDK retries
       // cannot borrow another request's exception or last-success timings.
@@ -112,14 +154,36 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
         signal?.throwIfAborted();
         init?.signal?.throwIfAborted();
         const current = attempt = { number: ++attemptCount, started: now(), timestamp: wall(), endpoint: endpoint(input) };
+        let outgoing = request;
+        let measured;
+        if (timing) {
+          measured = { number: current.number, startedMs: milliseconds(current.started - started) };
+          if (reconnectable) {
+            // The relay/server can join this physical fetch even if no SSE ID
+            // arrives. The request body and model inputs are unchanged.
+            const nonce = randomBytes(16).toString("hex");
+            const headers = new Headers(request.headers);
+            headers.set("x-qwen-timing-id", nonce);
+            outgoing = { ...request, headers };
+            measured.idSha256 = idDigest(nonce);
+          }
+          timing.attempts.push(measured);
+          if (timing.attempts.length > MAX_TIMED_ATTEMPTS) timing.attempts.shift();
+          timing.attemptCount = current.number;
+        }
         try {
-          const response = await (customFetch ?? globalThis.fetch)(input, request);
+          const response = await (customFetch ?? globalThis.fetch)(input, outgoing);
           current.headers_ms = milliseconds(now() - current.started);
           current.status = response.status;
+          if (measured) Object.assign(measured, { headersMs: current.headers_ms, status: current.status });
           return response; // No stream wrapping, body copies, or per-token hooks.
         } catch (error) {
           current.failed_ms = milliseconds(now() - current.started);
           current.causes = transportCauses(error);
+          if (measured) {
+            measured.failedMs = current.failed_ms;
+            measured.failureCode = current.causes.find((cause) => cause.code)?.code;
+          }
           failures.push({ attempt: current.number, elapsed_ms: current.failed_ms, causes: current.causes });
           if (failures.length > 4) failures.shift();
           if (retriedConnect || signal?.aborted || init?.signal?.aborted ||

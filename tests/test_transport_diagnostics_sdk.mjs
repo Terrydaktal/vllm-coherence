@@ -2,8 +2,9 @@
 // requests only. These tests never contact the model or read existing sessions.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -63,8 +64,10 @@ test("response-stream socket failure preserves partial content and headers timin
 test("installed provider reconnects before submission without duplicating the model request", installed, async (t) => {
   const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
   let received = 0, attempts = 0;
+  const ids = [];
   const server = createServer((request, response) => {
     received++;
+    assert.equal(request.headers["x-qwen-timing-id"], ids.at(-1));
     request.resume();
     request.on("end", () => {
       response.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -74,6 +77,7 @@ test("installed provider reconnects before submission without duplicating the mo
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   t.after(() => { server.closeAllConnections(); server.close(); });
   const fetch = async (...args) => {
+    ids.push(new Headers(args[1].headers).get("x-qwen-timing-id"));
     if (++attempts === 1) return fetchTimeout();
     return globalThis.fetch(...args);
   };
@@ -84,6 +88,88 @@ test("installed provider reconnects before submission without duplicating the mo
   assert.equal(received, 1);
   assert.equal(attempts, 2);
   assert.equal(result[TRANSPORT_ERROR], undefined);
+  const timing = result[Symbol.for("qwen-r9700:tool-cycle-provider:v1")];
+  assert.equal(timing.attemptCount, 2);
+  assert.equal(new Set(ids).size, 2);
+  for (const [index, id] of ids.entries()) {
+    assert.match(id, /^[a-f0-9]{32}$/);
+    assert.equal(timing.attempts[index].idSha256, createHash("sha256").update(id).digest("hex"));
+  }
+  assert.equal(timing.attempts[1].status, 200);
+  assert.ok(timing.points.firstContent >= timing.points.responseHookEnd);
+  assert.ok(timing.points.terminal >= timing.points.firstContent);
+  assert.doesNotMatch(JSON.stringify(result), /attemptCount|firstContent|idSha256/);
+});
+
+test("Pi persists a complete tool continuation through the real extension and provider paths", installed, async (t) => {
+  const { createAgentSession } = await mod("pi-coding-agent/dist/core/sdk.js");
+  const { SettingsManager } = await mod("pi-coding-agent/dist/core/settings-manager.js");
+  const { SessionManager } = await mod("pi-coding-agent/dist/core/session-manager.js");
+  const { DefaultResourceLoader } = await mod("pi-coding-agent/dist/core/resource-loader.js");
+  const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
+  const directory = await mkdtemp(join(tmpdir(), "tool-cycle-sdk-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const extension = join(directory, "trace.mjs");
+  const logs = join(directory, "numeric");
+  await writeFile(extension, [
+    'import install from ' + JSON.stringify(resolve("integrations/pi/qwen-progress.mjs")) + ';',
+    'import { createToolCycleTiming } from ' + JSON.stringify(resolve("integrations/pi/qwen-tool-cycle-timing.mjs")) + ';',
+    'import { createToolCycleRecorder } from ' + JSON.stringify(resolve("integrations/pi/qwen-tool-cycle-recorder.mjs")) + ';',
+    'export default function (pi) {',
+    '  const recorder = createToolCycleRecorder({ directory: ' + JSON.stringify(logs) + ' });',
+    '  const timing = createToolCycleTiming({ recorder, registeredToolNames: () => ["fixture_tool"] });',
+    '  install(pi, { scheduler: { read: () => ({ available: false }) }, cycleTiming: timing });',
+    '  pi.registerTool({ name: "fixture_tool", label: "Fixture", description: "Synthetic test tool",',
+    '    parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },',
+    '    execute: async () => ({ content: [{ type: "text", text: "SYNTHETIC_PRIVATE_TOOL_RESULT" }], details: {} }) });',
+    '}',
+  ].join("\n"));
+  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }, { projectTrusted: true });
+  const resourceLoader = new DefaultResourceLoader({ cwd: directory, agentDir: directory, settingsManager,
+    noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    additionalExtensionPaths: [extension], systemPrompt: "Synthetic tool cycle fixture." });
+  await resourceLoader.reload();
+  assert.deepEqual(resourceLoader.getExtensions().errors, []);
+  const localModel = { ...model, baseUrl: "http://127.0.0.1:1/v1" };
+  const nonces = [];
+  const fetch = async (_url, init) => {
+    nonces.push(new Headers(init.headers).get("x-qwen-timing-id"));
+    const first = nonces.length === 1;
+    const delta = first ? { tool_calls: [0, 1].map((index) => ({ index, id: "synthetic-tool-call-" + index, type: "function",
+      function: { name: "fixture_tool", arguments: '{"query":"SYNTHETIC_PRIVATE_TOOL_ARGUMENT"}' } })) }
+      : { content: "SYNTHETIC_PRIVATE_ANSWER" };
+    const chunk = { id: "chatcmpl-synthetic-" + nonces.length,
+      choices: [{ index: 0, delta, finish_reason: first ? "tool_calls" : "stop" }] };
+    return new Response("data: " + JSON.stringify(chunk) + "\n\n" + "data: [DONE]\n\n",
+      { headers: { "Content-Type": "text/event-stream" } });
+  };
+  const modelRuntime = { getModel: () => localModel, getAvailableSnapshot: () => [localModel], hasConfiguredAuth: () => true,
+    isUsingOAuth: () => false, getAuth: async () => ({ auth: { apiKey: "synthetic" }, env: {} }),
+    streamSimple: (m, context, options) => stream(m, context, { ...options, apiKey: "synthetic", fetch, maxRetries: 0 }) };
+  const sessionManager = SessionManager.create(directory, join(directory, "sessions"));
+  const { session } = await createAgentSession({ cwd: directory, agentDir: directory, model: localModel, modelRuntime,
+    resourceLoader, sessionManager, settingsManager, tools: ["fixture_tool"] });
+  t.after(() => session.dispose());
+  await session.bindExtensions({ uiContext: { notify: () => {} } });
+  await session.prompt("SYNTHETIC_PRIVATE_PROMPT");
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  assert.equal(nonces.length, 2);
+  const [file] = await readdir(logs);
+  const persisted = await readFile(join(logs, file), "utf8");
+  const [toolTurn, continuation] = persisted.trim().split("\n").map(JSON.parse);
+  assert.equal(toolTurn.outcome, "toolUse");
+  assert.equal(toolTurn.tools[0].name, "fixture_tool");
+  assert.equal(toolTurn.tools[0].outcome, "success");
+  for (const duration of [toolTurn.tools[0].phases.executeMs, toolTurn.tools[0].persistenceMs,
+    toolTurn.tools[0].dispatch.extensionMs, toolTurn.continuationGateMs, continuation.provider.preparation.transformMs]) {
+    assert.ok(Number.isFinite(duration) && duration >= 0);
+  }
+  assert.ok(toolTurn.provider.arguments.finalCount > 0);
+  assert.equal(continuation.cycle_id, toolTurn.cycle_id);
+  assert.equal(continuation.previous_response, toolTurn.response);
+  assert.equal(continuation.continuation.firstOutputObserved, true);
+  assert.equal(continuation.provider.attempts[0].idSha256, createHash("sha256").update(nonces[1]).digest("hex"));
+  assert.doesNotMatch(persisted, /SYNTHETIC_PRIVATE|synthetic-tool-call|chatcmpl-synthetic/);
 });
 
 test("transport report survives session persistence and expands outside model context", installed, async (t) => {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { SourceTextModule, SyntheticModule } from "node:vm";
 import { createPrefixLineage } from "../integrations/pi/qwen-prefix-lineage.mjs";
+import { createTransportDiagnostics, TRANSPORT_ERROR } from "../integrations/pi/qwen-transport-diagnostics.mjs";
 
 const records = [];
 const wireBodies = [];
@@ -24,8 +25,7 @@ class OpenAI {
 const stubs = {
   default: OpenAI,
   createPrefixLineage: (options) => createPrefixLineage({ ...options, emit: (record) => records.push(record) }),
-  createTransportDiagnostics: ({ fetch }) => ({ fetch, failure: () => undefined }),
-  TRANSPORT_ERROR: Symbol("transport"),
+  createTransportDiagnostics, TRANSPORT_ERROR,
   calculateCost: () => {}, clampThinkingLevel: (value) => value,
   formatProviderError: (value) => String(value), normalizeProviderError: (value) => value,
   AssistantMessageEventStream: EventStream, shortHash: () => "fixture",

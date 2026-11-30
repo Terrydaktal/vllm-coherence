@@ -315,6 +315,147 @@ TRANSPORT_PATCHES += tuple(
 )
 PATCHES += ABORTED_CONTEXT_PATCHES
 
+# Observe the provider's actual work without changing the request payload.
+TOOL_CYCLE_PROVIDER_PATCHES = (
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="918c795038a571d4e0d8f99fa0bf4e3d6fab289ec28514ce431e00917de70a5f",
+        old=b'        try {\n            const apiKey = getClientApiKey(',
+        new=b"""        transport?.instrumentProvider(output, context);
+        try {
+            const apiKey = getClientApiKey(""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="3b1f9344f26c658a233a4bd6d2d4eeb155fa17be05605d2d0c4cde391904fe7f",
+        old=b'            let params = buildParams(',
+        new=b'            transport?.mark("conversionStart");\n            let params = buildParams(',
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="f1055b4732119f2599973b07885c124b92d0ac4d628b38fb752d142bdbea2148",
+        old=b'            prefixLineage?.converted(params);\n',
+        new=b"""            transport?.mark("conversionEnd");
+            prefixLineage?.converted(params);
+            transport?.mark("payloadHooksStart");
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="e488459006896af300399ebe6e8f5457bf8e2bcdcd20261203e455a48a4716a5",
+        old=b'            const nextParams = await options?.onPayload?.(params, model);\n',
+        new=b"""            const nextParams = await options?.onPayload?.(params, model);
+            transport?.mark("payloadHooksEnd");
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="7a31b071773a8ffd87ced91184ba95d6bd13f7ed0d7cec7bc124d6a1de723219",
+        old=b'            prefixLineage?.wire(params);\n',
+        new=b"""            transport?.mark("wireObservationStart");
+            prefixLineage?.wire(params);
+            transport?.mark("sdkDispatch");
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="229964a7aaf7a8cb7741e0a62cdd124639475102664e69d0932456599a47c270",
+        old=b'            await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);\n',
+        new=b"""            transport?.mark("responseHookStart");
+            await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+            transport?.mark("responseHookEnd");
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="61e3d429077f358189f4a8d3ab58539d94cfb5e6a1485d1b2226eb363bd7e6fc",
+        old=b"""                prefixLineage?.responseId(chunk.id);
+                const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
+""",
+        new=b"""                prefixLineage?.responseId(chunk.id);
+                const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
+                transport?.chunk(choice);
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="cd475dbce4b936307bf9f176ba14e9b66d55131169bc93f8640b2dc782f496f7",
+        old=b"""                            if (toolCall.function?.arguments) {
+                                delta = toolCall.function.arguments;
+                                block.partialArgs = (block.partialArgs ?? "") + toolCall.function.arguments;
+                                block.arguments = parseStreamingJson(block.partialArgs);
+                            }
+                            else if (toolCall.custom?.input) {
+                                const nextInput = getCustomToolCallInput(block) + toolCall.custom.input;
+                                delta = appendCustomToolCallInput(block, nextInput, false) ?? "";
+                            }
+""",
+        new=b"""                            if (toolCall.function?.arguments || toolCall.custom?.input) {
+                                const parseStartedAt = transport?.clock();
+                                try {
+                                    if (toolCall.function?.arguments) {
+                                        delta = toolCall.function.arguments;
+                                        block.partialArgs = (block.partialArgs ?? "") + toolCall.function.arguments;
+                                        block.arguments = parseStreamingJson(block.partialArgs);
+                                    }
+                                    else {
+                                        const nextInput = getCustomToolCallInput(block) + toolCall.custom.input;
+                                        delta = appendCustomToolCallInput(block, nextInput, false) ?? "";
+                                    }
+                                }
+                                finally {
+                                    transport?.argumentParse(parseStartedAt);
+                                }
+                            }
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="4652bf7c1b29ed4bf05bbd0ad6dd0a26270e818b7c74de8a51301c57ca37b189",
+        old=b"""            for (const block of blocks) {
+                finishBlock(block);
+            }
+""",
+        new=b"""            transport?.mark("streamReadEnd");
+            for (const block of blocks) {
+                const parseStartedAt = block.type === "toolCall" ? transport?.clock() : undefined;
+                let accepted = false;
+                try {
+                    finishBlock(block);
+                    accepted = true;
+                }
+                finally {
+                    if (parseStartedAt !== undefined) transport.argumentParse(parseStartedAt, true, accepted);
+                }
+            }
+            transport?.mark("responseAssemblyEnd");
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="d147b3f8bff9496d62f1174c63f10583ec6ceb05abb637f289dba7232e2de940",
+        old=b'            prefixLineage?.assembled(output, true);\n',
+        new=b"""            prefixLineage?.assembled(output, true);
+            transport?.finishProvider(output);
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="302060a5b451f69da1f9b4534601ca9b310684da5946feeb100af3d84207546b",
+        old=b'            prefixLineage?.assembled(output, false);\n',
+        new=b"""            prefixLineage?.assembled(output, false);
+            transport?.finishProvider(output);
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="7aca7adc03b065efdf004187abc798da750d14177e970326325deaf1229815c2",
+        old=b'            transport?.mark("payloadHooksStart");\n',
+        new=b'            transport?.mark("payloadHooksStart");\n            transport?.bindPayload(params);\n',
+    ),
+)
+TRANSPORT_PATCHES += TOOL_CYCLE_PROVIDER_PATCHES
+PATCHES += TOOL_CYCLE_PROVIDER_PATCHES
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()

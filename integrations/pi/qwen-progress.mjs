@@ -1,4 +1,5 @@
 import { createSchedulerTelemetry, toolGraceDescription, requestPhaseStatus, formatGenerationStats, REQUEST_PHASE_LABELS } from "./qwen-radiance-scheduler-telemetry.mjs";
+import { createToolCycleTiming, toolCycleLines } from "./qwen-tool-cycle-timing.mjs";
 
 // The combined telemetry reader is cheap and shared across extensions. Keep
 // the spinner cadence aligned with it so round/acceptance values do not sit
@@ -10,6 +11,7 @@ const ROLLING_RATE_MS = 3000;
 const STATUS_KEY = "qwen-output-rate";
 const TARGET_API = "openai-completions";
 const TARGET_PROVIDER = "qwen-r9700";
+const isRadiance = (ctx) => ctx?.model?.provider === TARGET_PROVIDER && ctx.model.api === TARGET_API;
 
 function formatContextTokens(tokens) {
 	if (!Number.isFinite(tokens) || tokens < 0) return undefined;
@@ -55,7 +57,7 @@ function describeSampling(values) {
 }
 
 function enableContinuousUsage(event, ctx) {
-	if (ctx?.model?.provider !== TARGET_PROVIDER || ctx.model.api !== TARGET_API) return undefined;
+	if (!isRadiance(ctx)) return undefined;
 
 	const payload = event?.payload;
 	if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return undefined;
@@ -98,7 +100,9 @@ function reportedReasoningTokens(update) {
 	return Number.isSafeInteger(reasoning) && reasoning >= 0 ? reasoning : undefined;
 }
 
-export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry() } = {}) {
+export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(), cycleTiming = createToolCycleTiming({
+	registeredToolNames: () => (pi.getAllTools?.() ?? []).map((tool) => tool.name),
+}) } = {}) {
 	let timer;
 	let startedAt = 0;
 	let firstDataAt = 0;
@@ -160,26 +164,27 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	const unsubscribe = scheduler.subscribe?.(() => render());
 
 	pi.registerCommand?.("qwen-timing", {
-		description: "Show numeric phase timings for the current or last model response",
+		description: "Show tool, continuation, transport and backend timing evidence",
 		handler: async (_args, ctx) => {
 			const report = requestTiming ?? lastTiming;
-			if (!report) { ctx.ui.notify("No response timing has been observed in this Pi window yet.", "info"); return; }
-			const ms = (value) => value === undefined ? "not observed" : `${value.toFixed(1)} ms`;
-			const lines = [
-				`Tool completion → request hook: ${ms(report.toolGapMs)}`,
-				`Request hook → HTTP response headers: ${ms(report.headersMs)}`,
-				`Request hook → first output: ${ms(report.firstDataMs)}`,
-			];
-			if (report.backend) {
+			const cycleLines = toolCycleLines(cycleTiming.getReport());
+			if (!report && !cycleLines.length) { ctx.ui.notify("No response timing has been observed in this Pi window yet.", "info"); return; }
+			const ms = (value) => value === undefined ? "not observed" : value.toFixed(1) + " ms";
+			const lines = report ? [
+				"Tool completion → request hook: " + ms(report.toolGapMs),
+				"Request hook → HTTP response headers: " + ms(report.headersMs),
+				"Request hook → first output: " + ms(report.firstDataMs),
+			] : [];
+			if (report?.backend) {
+				lines.push("Live scheduler sample for this chat · use the backend join ID for exact request attribution");
 				for (const [phase, elapsed] of Object.entries(report.backend.timings_ms)) {
-					if (phase !== "complete") lines.push(`${REQUEST_PHASE_LABELS[phase]}: ${ms(elapsed)}`);
+					if (phase !== "complete") lines.push(REQUEST_PHASE_LABELS[phase] + ": " + ms(elapsed));
 				}
 				if (report.backend.first_token_ms !== null) {
-					lines.push(`Backend admission → first token: ${ms(report.backend.first_token_ms)}`);
-					if (report.firstDataMs !== undefined) lines.push(`Preparation, network and stream delivery combined: ${ms(Math.max(0, report.firstDataMs - report.backend.first_token_ms))}`);
+					lines.push("Backend admission → first token: " + ms(report.backend.first_token_ms));
 				}
 			} else lines.push("Detailed backend timings: not observed");
-			lines.push("These are elapsed times, not GPU kernel timings. Escape closes this view.");
+			lines.push(...cycleLines, "Escape closes this view.");
 			if (ctx.ui.select) await ctx.ui.select("Qwen response timing", lines);
 			else ctx.ui.notify(lines.join("\n"), "info");
 		},
@@ -633,17 +638,25 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	// register this Pi window with the singleton scheduler telemetry stream.
 	pi.on("session_start", (_event, ctx) => {
 		finish();
+		cycleTiming.reset("session_start");
+		lastTiming = nextRequestFromToolsAt = undefined;
 		ctx.ui?.setStatus?.(STATUS_KEY, undefined);
 		scheduler.start?.(ctx);
 	});
 	pi.on("session_switch", (_event, ctx) => {
 		finish();
+		cycleTiming.reset("session_switch");
+		lastTiming = nextRequestFromToolsAt = undefined;
 		ctx.ui?.setStatus?.(STATUS_KEY, undefined);
 		scheduler.start?.(ctx);
 	});
-	pi.on("agent_start", (_event, ctx) => begin(ctx));
+	pi.on("agent_start", (_event, ctx) => {
+		if (isRadiance(ctx)) cycleTiming.agentStart();
+		begin(ctx);
+	});
 
 		pi.on("before_provider_request", (event, ctx) => {
+			if (isRadiance(ctx) && event.payload?.stream === true) cycleTiming.request(event.payload);
 			const replacementPayload = enableContinuousUsage(event, ctx);
 			const observedSampling = samplingValues(replacementPayload ?? event?.payload);
 			activeSampling = observedSampling;
@@ -671,6 +684,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	});
 
 	pi.on("after_provider_response", () => {
+		cycleTiming.headers();
 		if (startedAt === 0) return;
 			providerHeadersReceived = true;
 			if (requestTiming) requestTiming.headersMs = monotonicNow() - startedAt;
@@ -679,6 +693,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	});
 
 	pi.on("message_update", (event) => {
+		cycleTiming.update(event.assistantMessageEvent);
 		if (startedAt === 0 || finishedAt !== 0) return;
 		const update = event.assistantMessageEvent;
 		const now = monotonicNow();
@@ -738,6 +753,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	});
 
 	pi.on("message_end", (event) => {
+		cycleTiming.messageEnd(event.message);
 		if (startedAt === 0 || event.message?.role !== "assistant") return;
 		clearRequestContext();
 		const outputTokens = event.message?.usage?.output;
@@ -749,6 +765,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	});
 
 	pi.on("tool_execution_start", (event) => {
+		cycleTiming.toolStart(event);
 		if (startedAt === 0) return;
 		// Track only tool identity and duration, never its arguments or output.
 		const name = typeof event.toolName === "string" && /^[\w.-]{1,80}$/.test(event.toolName) ? event.toolName : "tool";
@@ -758,12 +775,14 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	});
 
 	pi.on("tool_execution_end", (event) => {
+		cycleTiming.toolEnd(event);
 		if (startedAt === 0 || !runningTools.delete(event.toolCallId)) return;
 			if (runningTools.size === 0) nextRequestFromToolsAt = toolsFinishedAt = monotonicNow();
 		render();
 	});
 
 	pi.on("turn_end", (event) => {
+		cycleTiming.turnEnd(event);
 		// Next-turn context preparation follows this event. Keep its one-line
 		// wait visible until the provider request, cancellation or agent end.
 		if (startedAt !== 0 && toolsFinishedAt !== 0 &&
@@ -773,12 +792,18 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		}
 		finish();
 	});
-	pi.on("agent_end", () => finish());
-	pi.on("agent_settled", () => finish());
-	pi.on("session_before_compact", () => finish());
-	pi.on("session_shutdown", () => {
+	pi.on("agent_end", () => { cycleTiming.agentEnd(); finish(); });
+	pi.on("agent_settled", () => {
+		cycleTiming.finish("agent_settled");
+		nextRequestFromToolsAt = undefined;
+		finish();
+	});
+	pi.on("session_before_compact", () => { cycleTiming.compactionStart(); finish(); });
+	pi.on("session_compact", () => cycleTiming.compactionEnd());
+	pi.on("session_shutdown", async () => {
 			finish();
 			unsubscribe?.();
 		scheduler.stop?.();
+		await cycleTiming.close();
 	});
 }

@@ -50,7 +50,13 @@ function visibleText(message) {
 function entryCost(entry, count) {
   // Serialize only the ALLOWED message supplied by the caller. A purged source
   // is never fetched again to recover thinking or omitted messages.
-  return count(JSON.stringify(entry.type === "message" ? entry.message : { summary: entry.summary })) + 8;
+  if (entry.type !== "message") return count(JSON.stringify({ summary: entry.summary })) + 8;
+  if (entry.message.role !== "toolResult" || entry.message.qwenToolElapsedMs === undefined) {
+    return count(JSON.stringify(entry.message)) + 8;
+  }
+  // The transcript timer is presentation metadata and is absent from provider input.
+  const { qwenToolElapsedMs, ...message } = entry.message;
+  return count(JSON.stringify(message)) + 8;
 }
 
 function toolGroups(entries) {

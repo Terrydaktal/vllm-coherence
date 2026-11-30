@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import install from "../integrations/pi/qwen-progress.mjs";
+import { createToolCycleTiming } from "../integrations/pi/qwen-tool-cycle-timing.mjs";
 import { REQUEST_PHASE_LABELS } from "../integrations/pi/qwen-radiance-scheduler-telemetry.mjs";
 
 function fixture(t, schedulerOverride) {
@@ -21,7 +22,10 @@ function fixture(t, schedulerOverride) {
     start() {}, bind() {}, clear() {}, stop() {},
     read() { return { available: false }; },
   };
-  install({ on: (name, handler) => handlers.set(name, handler), registerCommand: (name, value) => commands.set(name, value) }, { scheduler });
+  const cycleTiming = createToolCycleTiming({
+    recorder: { record() {}, async flush() {}, health: () => ({ written: 0, pending: 0, dropped: 0, errors: 0 }), path: "fixture" },
+  });
+  install({ on: (name, handler) => handlers.set(name, handler), registerCommand: (name, value) => commands.set(name, value) }, { scheduler, cycleTiming });
   const emit = (name, event = {}) => handlers.get(name)?.(event, ctx);
   emit("before_provider_request", { payload: { stream: true } });
   t.after(() => {
@@ -92,10 +96,11 @@ test("a completed 717-token tool call becomes a tool timer without a pinned resp
   assert.equal(f.working.at(-1), "Qwen running bash 56s • model output ended");
   assert.equal(f.statuses.at(-1), undefined);
   f.emit("tool_execution_end", { toolCallId: "one",
-    get result() { assert.fail("progress must not inspect tool results"); } });
+    result: { content: [{ type: "text", text: "PRIVATE_TOOL_RESULT" }] } });
   f.advance(2000);
   assert.match(f.working.at(-1), /preparing tool continuation.*tools finished · 2s/);
   assert.equal(f.statuses.at(-1), undefined);
+  assert.doesNotMatch(f.working.at(-1), /PRIVATE_TOOL_RESULT/);
   f.emit("turn_end");
   assert.equal(f.working.at(-1), undefined);
 });

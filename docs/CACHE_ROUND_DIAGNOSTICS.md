@@ -141,12 +141,40 @@ is not measured as GPU generation time. A nonstreaming response may have no
 first-content stream marker; its engine first-output boundary remains distinct
 from response completion.
 
+### Tool calls and the next response
+
+Run **/qwen-timing** in Pi to see the current or latest request and the tools
+that led to it. Each completed Pi response also writes a numeric record to
+the path shown in the timing view. Related responses share an opaque cycle ID
+and have increasing sequence numbers. The recorder keeps the current file and
+one rotated file, each capped at 2 MiB. Its counters show drops and write errors.
+
+| Stage | What Pi measures |
+| --- | --- |
+| Tool arguments | Stream interval for each observed argument block, incremental and final parser time, and rejected final parses. |
+| Tool execution | Preparation, validation, policy hooks, dispatch wait, execution, progress-update drain, and result hooks. Parallel tool lifetimes overlap. The report shows elapsed batch time and the union of the intervals. |
+| Result publication | Condensation and archive work when observed, end-event delivery to extensions and synchronous subscribers, and session append. The synchronous subscriber interval ends before terminal painting. |
+| Continuation | Gate and compaction timing, context filtering, LLM message conversion, auth resolution, provider payload construction and hooks. |
+| HTTP and SSE | Each physical fetch attempt, headers or failure, first parsed chunk, first content, first client output, and response assembly. An early role-only SSE frame has its own boundary. |
+
+The trace records registered tool names, counts, durations, outcomes and
+opaque request digests. Chat text, tool arguments, tool results, raw request
+IDs and headers stay out of the diagnostic files. The tool result already in
+Pi's normal transcript is unaffected. Client offsets share a monotonic clock
+within each agent cycle. Backend timings use the AI host's clock.
+
+For a successful streamed response, the **Backend response join** digest
+identifies the matching server request. When the timing observer is installed
+on the backend, the **HTTP attempt** digest identifies an individual request
+even if Pi received no SSE ID. A failed connection may have no backend arrival.
+On Pi-opsec, the relay must support the timing ID for the pre-SSE join.
+
 Preserve each participating API/engine process's numeric log, rotated log and
 health snapshot. All timestamps must share the same hashed boot identity;
 the analyzer refuses cross-process subtraction when the clock domain is missing
 or differs. An explicit internal-ID bridge is required to join request identities.
-Matching chat identity, active-request snapshots and nearby timestamps are not
-substitutes. Use any of the recorded HTTP/API/internal request SHA-256 digests:
+The analyzer joins only explicit request identities. It accepts any recorded
+client-attempt, HTTP, API, or engine request digest.
 
 ```bash
 UV_CACHE_DIR=/data/.cache/uv uv run python tools/analyze_cache_job_telemetry.py \
@@ -155,6 +183,7 @@ UV_CACHE_DIR=/data/.cache/uv uv run python tools/analyze_cache_job_telemetry.py 
   --cache-log /tmp/capture/engine-cache-jobs.jsonl \
   --health /tmp/capture/api-cache-jobs-health.json \
   --health /tmp/capture/engine-cache-jobs-health.json \
+  --pi-tool-cycle-log /tmp/capture/pi-tool-cycle.jsonl \
   --output /tmp/capture/first-output.json
 ```
 
@@ -165,6 +194,11 @@ Every observed span is clipped to that window. `covered_union_ms` merges nested
 and concurrent spans; `unattributed_ms` retains the rest of the elapsed wall time.
 Their sum equals the latency window. Per-stage overlap times can exceed that
 window when added and must never be presented as a serial total.
+
+The client log is optional and the flag can be repeated for rotated logs. The
+analyzer attaches the matching Pi response and its preceding response in the
+same tool cycle. Missing or ambiguous records are reported with their reason.
+The analysis keeps client and backend intervals in their respective clock domains.
 
 `INCOMPLETE` is reported for missing/ambiguous start, bridge or output boundaries,
 missing terminal completion, failed/cancelled phases, unmatched lifecycle health,

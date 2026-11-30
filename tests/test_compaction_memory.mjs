@@ -114,6 +114,11 @@ test("tail selects contiguous suffix and never cuts a parallel tool group", () =
   assert.equal(whole.estimatedTokens, groupBudget);
   assert.equal(whole.overBudget, false);
   assert.deepEqual(entries, before);
+  const withTiming = structuredClone(entries);
+  withTiming[2].message.qwenToolElapsedMs = 1700;
+  const timedTail = selectProtectedTail(withTiming, { tokenBudget: groupBudget, estimateTokens: count });
+  assert.deepEqual(timedTail.sourceIds, whole.sourceIds);
+  assert.equal(timedTail.estimatedTokens, whole.estimatedTokens);
 });
 
 test("interleaved groups are kept as an indivisible chronological interval", () => {
