@@ -1132,10 +1132,148 @@ def with_window_relative_stream_limit(patch: FilePatch) -> FilePatch:
     # Maintain the existing 240K ceiling on 253,792-token and smaller lanes.
     # Larger contexts retain the same 13,792-token checkpoint reserve.
     new = b"        const threshold = Math.min(window - reserve, Math.max(240000, window - 13792));\n"
+    previous = patch.new.replace(old, new)
+    # Only walk ancestry on a leaf change or when a measured update could
+    # actually interrupt this stream. Keep recording monotonic usage below the threshold.
+    ancestry = b"getLatestCompactionEntry(this.sessionManager.getBranch())?.id !== stream.compactionId"
+    current = previous.replace(
+        b"sessionId: this.sessionManager.getSessionId(), promptTokens: undefined, outputTokens: -1,",
+        b"sessionId: this.sessionManager.getSessionId(), leafId: this.sessionManager.getLeafId(),\n"
+        b"                sameCompaction: true, promptTokens: undefined, outputTokens: -1,",
+    ).replace(
+        b"this.sessionManager.getSessionId() !== stream.sessionId ||\n            " + ancestry,
+        b"this.sessionManager.getSessionId() !== stream.sessionId",
+    ).replace(b"        const usage = message.usage;", b"""        const leafId = this.sessionManager.getLeafId();
+        if (leafId !== stream.leafId) {
+            stream.sameCompaction = getLatestCompactionEntry(this.sessionManager.getBranch())?.id === stream.compactionId;
+            stream.leafId = leafId;
+        }
+        if (!stream.sameCompaction) return;
+        const usage = message.usage;""").replace(
+        b"if (tokens < threshold) return;", b"if (tokens < threshold || " + ancestry + b") return;",
+    )
+    return replace(patch, new=current, legacy=(*patch.legacy, previous, patch.new))
+
+
+def allow_builtin_thinking_cache(patch: FilePatch) -> FilePatch:
+    old = b"const incremental = this.markdownTransformers.length === 0;"
+    if old not in patch.new:
+        return patch
+    new = b'const incremental = streamingMarkdownMode(this.markdownTransformers, "assistant-thinking") !== undefined;'
     return replace(patch, new=patch.new.replace(old, new), legacy=(*patch.legacy, patch.new))
 
 
-PATCHES += tuple(with_window_relative_stream_limit(patch) for patch in STREAM_COMPACTION_PATCHES)
+PATCHES += tuple(allow_builtin_thinking_cache(with_window_relative_stream_limit(patch))
+                 for patch in STREAM_COMPACTION_PATCHES)
+
+
+# The coding-agent modules here already have authenticated changes in this
+# patch group. Every transform below also reverses unambiguously to stock Pi.
+MERMAID = "node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/mermaid.js"
+PATCHES += (
+    FilePatch(
+        relative_path=MERMAID,
+        preimage_sha256="da9ebc988b4fbda381f886acda210e4efeb0a894701fe630e1cbd7f0b5bd8bb7",
+        old=b"""export function createMermaidMarkdownTransformer(options) {
+    return (markdown, context) => {
+""",
+        new=b"""export function createMermaidMarkdownTransformer(options) {
+    const transform = (markdown, context) => {
+""",
+    ),
+    FilePatch(
+        relative_path=MERMAID,
+        preimage_sha256="da9ebc988b4fbda381f886acda210e4efeb0a894701fe630e1cbd7f0b5bd8bb7",
+        old=b"""            .join("");
+    };
+}
+""",
+        new=br"""            .join("");
+    };
+    builtinModes.set(transform, options.getMode);
+    return transform;
+}
+const builtinModes = new WeakMap();
+export function streamingMarkdownMode(transformers, source) {
+    if (transformers.length === 0) return "plain";
+    if (transformers.length !== 1 || !builtinModes.has(transformers[0])) return undefined;
+    if (source === "assistant-thinking" || builtinModes.get(transformers[0])() !== "streaming") return "plain";
+    return "mermaid";
+}
+export function streamingMermaidTransform(transform) {
+    return (text, width) => {
+        // Marked reassembles the raw paragraphs, ATX headings and blank separators
+        // byte-for-byte for this subset. Other syntax runs the exact transformer.
+        const plain = !/[\r\t]|(?:^|\n)(?!$|\n|\p{L}|#{1,6} )/u.test(text);
+        return plain ? text : transform(text, width);
+    };
+}
+""",
+    ),
+)
+ASSISTANT_RENDERER = "node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/assistant-message.js"
+PATCHES += tuple(
+    FilePatch(relative_path=ASSISTANT_RENDERER,
+              preimage_sha256="9214a98070719bca4d4162510c95627d61dda8850fe22071905a63a477f575a8",
+              old=old, new=new)
+    for old, new in (
+        (b'import { createMarkdownTransform } from "./markdown-transform.js";\n',
+         b'import { createMarkdownTransform } from "./markdown-transform.js";\n'
+         b'import { streamingMarkdownMode, streamingMermaidTransform } from "./mermaid.js";\n'),
+        (b"        // Clear content container\n",
+         b"""        const previousText = this.streamingTextBlocks;
+        const textMode = isStreaming ? streamingMarkdownMode(this.markdownTransformers, "assistant") : undefined;
+        this.streamingTextBlocks = textMode === undefined ? undefined : new Map();
+        // Clear content container
+"""),
+        (b"""                this.contentContainer.addChild(new Markdown(content.text.trim(), this.outputPad, 0, this.markdownTheme, undefined, {
+                    transform: createMarkdownTransform("assistant", this.isStreaming, this.markdownTransformers),
+                }));
+""",
+         b"""                const text = content.text.trim();
+                let component = previousText?.get(i);
+                if (this.streamingTextBlocks && component?.paddingX === this.outputPad && component.options.streamMode === textMode) {
+                    component.setStreamingText(text);
+                } else {
+                    const transform = createMarkdownTransform("assistant", this.isStreaming, this.markdownTransformers);
+                    const options = textMode === undefined ? { transform } : {
+                        streamingAppend: true, streamMode: textMode,
+                        streamingTransform: textMode === "mermaid" ? streamingMermaidTransform(transform) : undefined,
+                    };
+                    component = new Markdown(text, this.outputPad, 0, this.markdownTheme, undefined, options);
+                }
+                this.streamingTextBlocks?.set(i, component);
+                this.contentContainer.addChild(component);
+"""),
+    )
+)
+
+PATCHES += (
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=b"""                    this.streamingMessage = event.message;
+                    this.streamingComponent.updateContent(this.streamingMessage, true);
+                    for (const content of this.streamingMessage.content) {
+                        if (content.type === "toolCall") {
+""",
+        new=b"""                    this.streamingMessage = event.message;
+                    const update = event.message.provider === "qwen-r9700" ? event.assistantMessageEvent : undefined;
+                    if (update?.type === "usage_update") {
+                        this.ui.requestRender(); // Refresh the footer without rebuilding message or tool components.
+                        break;
+                    }
+                    if (update?.type !== "toolcall_delta" && update?.type !== "toolcall_end") {
+                        this.streamingComponent.updateContent(this.streamingMessage, true);
+                    }
+                    const index = update?.contentIndex;
+                    const changed = Number.isSafeInteger(index) && index >= 0 && index < this.streamingMessage.content.length
+                        ? [this.streamingMessage.content[index]] : this.streamingMessage.content;
+                    for (const content of changed) {
+                        if (content.type === "toolCall") {
+""",
+    ),
+)
 
 
 PATCHES += (

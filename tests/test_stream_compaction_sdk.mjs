@@ -575,3 +575,34 @@ test("the real OpenAI SSE adapter interrupts content-bearing continuous usage an
   assert.equal(partialEntries(reopened.getEntries())[0].message.stopReason, "aborted");
   assert.equal(reopened.getEntries().filter((entry) => entry.type === "compaction").length, 1);
 });
+
+test("stream compaction validates ancestry on a leaf change and at the threshold", options, async () => {
+  const { AgentSession } = await mod("pi-coding-agent/dist/core/agent-session.js");
+  const signal = new AbortController();
+  const model = { provider: "qwen-r9700", id: "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",
+    api: "openai-completions", contextWindow: 327952 };
+  const state = {
+    model, agent: { signal: signal.signal, abort: () => signal.abort() },
+    settingsManager: { getCompactionSettings: () => ({ enabled: true, reserveTokens: 8192 }) },
+    sessionManager: { getSessionId: () => "session", getLeafId: () => leaf,
+      getBranch() { reads++; return [{ type: "compaction", id: compaction }]; } },
+  };
+  let leaf = "original", compaction = "first", reads = 0;
+  const update = (type, input, output) => AgentSession.prototype._observeStreamCompaction.call(state, {
+    type, message: { role: "assistant", provider: model.provider, model: model.id, api: model.api,
+      timestamp: 1, usage: usage(input, output) },
+  });
+  update("message_start", 0, 0);
+  for (let output = 1; output < 101; output++) update("message_update", 312000, output);
+  assert.equal(reads, 1, "no branch walk during ordinary updates");
+  leaf = "other"; compaction = "second";
+  update("message_update", 311000, 4000);
+  assert.equal(reads, 2);
+  assert.equal(signal.signal.aborted, false);
+  leaf = "original"; compaction = "first";
+  update("message_update", 312000, 101);
+  assert.equal(reads, 3);
+  update("message_update", 312000, 2160);
+  assert.equal(reads, 4);
+  assert.equal(signal.signal.aborted, true);
+});

@@ -90,7 +90,7 @@ const renderChunks = Symbol.for("pi.tui.renderChunks");''',
         const contentWidth = Math.max(1, width - this.paddingX * 2);
         // Convert tokens to styled terminal output''',
     )
-    return _replace(
+    source = _replace(
         source,
         b'''        // Combine top padding, content, and bottom padding
         const result = emptyLines.concat(contentLines, emptyLines);
@@ -102,4 +102,22 @@ const renderChunks = Symbol.for("pi.tui.renderChunks");''',
         b'''        // Combine top padding, content, and bottom padding
         const result = emptyLines.concat(contentLines, emptyLines);
         return result.length > 0 ? result : [""];''',
+    )
+
+    return patch_streaming_transform(source)
+
+
+def patch_streaming_transform(source: bytes) -> bytes:
+    """Preserve width-dependent Mermaid output while caching its rendered rows."""
+    return _replace(
+        source,
+        b"""        return this.streamingRows.render(this.text, width);""",
+        b"""        if (!this.options.streamingTransform) return this.streamingRows.render(this.text, width);
+        if (this.cachedText !== this.text || this.cachedWidth !== width) {
+            const availableWidth = Math.max(1, width - this.paddingX * 2);
+            this.transformedStreamingText = this.options.streamingTransform(this.text, availableWidth);
+            this.cachedText = this.text;
+            this.cachedWidth = width;
+        }
+        return this.streamingRows.render(this.transformedStreamingText, width);""",
     )

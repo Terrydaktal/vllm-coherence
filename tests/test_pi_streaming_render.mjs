@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { stripVTControlCharacters } from "node:util";
 
 const root = process.env.QWEN_TEST_PI_ROOT ??
   join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
@@ -11,7 +12,7 @@ const installed = existsSync(join(root, "pi-tui/dist/index.js"));
 const renderChunks = Symbol.for("pi.tui.renderChunks");
 const modules = async () => {
   const load = (name) => import(pathToFileURL(join(root, name)));
-  const { initTheme, getMarkdownTheme } = await load(
+  const { initTheme, getMarkdownTheme, theme } = await load(
     "pi-coding-agent/dist/modes/interactive/theme/theme.js",
   );
   initTheme("dark", false);
@@ -19,7 +20,7 @@ const modules = async () => {
   const { AssistantMessageComponent } = await load(
     "pi-coding-agent/dist/modes/interactive/components/assistant-message.js",
   );
-  return { ...tui, markdownTheme: getMarkdownTheme(), AssistantMessageComponent };
+  return { ...tui, markdownTheme: getMarkdownTheme(), theme, AssistantMessageComponent };
 };
 
 const line = (index) => "Step " + index + " checks the **input** and records the result in the cache.";
@@ -186,4 +187,46 @@ test("assistant streaming stays in normal scrollback with stock terminal output"
   }
   assert.deepEqual(incremental.ui.previousLines, baseline.ui.previousLines);
   assert.deepEqual(incremental.writes, baseline.writes);
+});
+
+test("visible answer rows remain incremental with Pi's default Mermaid transformer and still match final rendering", { skip: !installed }, async () => {
+  const { AssistantMessageComponent, markdownTheme, theme } = await modules();
+  const { createMermaidMarkdownTransformer } = await load("pi-coding-agent/dist/modes/interactive/components/mermaid.js");
+  let mode = "streaming";
+  const mermaid = createMermaidMarkdownTransformer({ getMode: () => mode, theme });
+  const custom = (text, context) => mermaid(text, context);
+  const view = (transformers) => new AssistantMessageComponent(undefined, false, markdownTheme, "Thinking...", 1, transformers);
+  const current = view([mermaid]), reference = view([custom]);
+  const source = Array.from({ length: 270 }, (_, i) => line(i)).join("\n\n");
+  let text = source;
+  const snapshot = (text) => ({ role: "assistant", content: [{ type: "text", text }] });
+  const frame = (streaming = true, width = 88) => {
+    const message = snapshot(text);
+    current.updateContent(message, streaming);
+    reference.updateContent(message, streaming);
+    const chunks = current[renderChunks](width);
+    assert.deepEqual(chunks.flat(), reference[renderChunks](width).flat());
+    return chunks;
+  };
+  const first = frame();
+  text += "\n\nOne more paragraph.";
+  assert.ok(frame().some((rows) => first.includes(rows) && rows.length >= 128));
+  // Retain the original Mermaid transform for actual diagrams, unusual Markdown
+  // and narrower terminal widths, including a switch out of streamed diagrams.
+  text += "\n\nA list\n\n- initial\n- data\n\n~~~MeRmAiD\ngraph TD\n A-->B\n~~~";
+  frame();
+  frame(true, 18);
+  text += "\n\nUse a [reference][x].\n\n[x]: https://example.com\n\n[x]: https://example.org";
+  frame();
+  mode = "final";
+  frame();
+  frame(false);
+  text = "Replacement\r\n\r\n\tfirst. ";
+  frame();
+
+  const customView = view([(text, context) => context.isStreaming ? "custom preview" : "custom final"]);
+  customView.updateContent(snapshot("Initial"), true);
+  assert.match(stripVTControlCharacters(customView.render(80).join("")), /custom preview/);
+  customView.updateContent(snapshot("Initial"), false);
+  assert.match(stripVTControlCharacters(customView.render(80).join("")), /custom final/);
 });
