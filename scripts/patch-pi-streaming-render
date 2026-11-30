@@ -9,7 +9,12 @@ import tempfile
 from pathlib import Path
 
 from pi_streaming_markdown_patch import patch_markdown
-from pi_streaming_screen_patch import patch_main_screen, patch_tui
+from pi_streaming_screen_patch import (
+    patch_main_screen,
+    patch_mosh_grow,
+    patch_mosh_keyboard,
+    patch_tui,
+)
 
 
 HERE = Path(__file__).resolve().parent
@@ -27,9 +32,16 @@ PATCHES = {
     ),
     "tui-main-screen.js": (
         "c039d81fb26597669b13fd249dd4bf685c9a7608e3eb0c9bb3460df89271cd49",
-        "1459800fcdbfefb98bd2d80a5cfd7a3fec981d15bfdfe20d7badf8f1b37b2e9a",
+        "416ee1ed3845464512e258a3ffc7e68a2c916e52f99a927a775295325e1bebe6",
         patch_main_screen,
     ),
+}
+# Allow the exact previous renderer to upgrade without reinstalling Pi.
+UPGRADES = {
+    ("tui-main-screen.js", "f3d53e0a4e07a30bef27e43b61b90ac5f0d39689e24c43fc0a6fb9011ec6b26f"):
+        patch_mosh_grow,
+    ("tui-main-screen.js", "1459800fcdbfefb98bd2d80a5cfd7a3fec981d15bfdfe20d7badf8f1b37b2e9a"):
+        patch_mosh_keyboard,
 }
 MODULES = {
     "components/pi-streaming-markdown.mjs": "pi-streaming-markdown.mjs",
@@ -101,7 +113,9 @@ def run(runtime, *, apply):
         if digest == postimage:
             continue
         if digest != preimage:
-            raise ValueError(f"file differs from pinned Pi TUI ABI: {path}")
+            transform = UPGRADES.get((relative, digest))
+            if transform is None:
+                raise ValueError(f"file differs from pinned Pi TUI ABI: {path}")
         updated = transform(data)
         if hashlib.sha256(updated).hexdigest() != postimage:
             raise ValueError(f"unexpected renderer postimage: {path}")

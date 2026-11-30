@@ -25,6 +25,58 @@ const modules = async () => {
 const line = (index) => "Step " + index + " checks the **input** and records the result in the cache.";
 const thinking = (text) => ({ role: "assistant", content: [{ type: "thinking", thinking: text }] });
 
+test("Termux Mosh keyboard resizes retain history when the transport supports recall", { skip: !installed }, async () => {
+  const { Text, TuiMainScreen } = await modules();
+  const keys = ["TERMUX_VERSION", "MOSH_NATIVE_TERMUX", "MOSH_VIEWPORT_RECALL", "TMUX"];
+  const saved = keys.map((key) => process.env[key]);
+  try {
+    for (const [env, replayOnShrink, replayOnGrow] of [
+      [{ MOSH_NATIVE_TERMUX: "1" }, false, true],
+      [{ MOSH_NATIVE_TERMUX: "1", MOSH_VIEWPORT_RECALL: "1" }, false, false],
+      [{ MOSH_NATIVE_TERMUX: "1", MOSH_VIEWPORT_RECALL: "1", TMUX: "socket,123,0" }, true, true],
+      [{ MOSH_NATIVE_TERMUX: "1", TMUX: "socket,123,0" }, true, true],
+      [{ MOSH_NATIVE_TERMUX: "0" }, true, true],
+      [{}, true, true],
+      [{ TERMUX_VERSION: "local" }, false, false],
+    ]) {
+      for (const key of keys) delete process.env[key];
+      Object.assign(process.env, env);
+      const writes = [];
+      const terminal = { columns: 80, rows: 40, write: (data) => writes.push(data), hideCursor() {}, showCursor() {} };
+      const ui = new TuiMainScreen(terminal);
+      ui.addChild(new Text(Array.from({ length: 150 }, (_, i) => `history-marker-${i}`).join("\n"), 0, 0));
+      const editor = new Text("prompt", 0, 0);
+      ui.addChild(editor);
+      ui.renderNow();
+      for (const [cols, rows, replay] of [[80, 32, replayOnShrink], [80, 20, replayOnShrink],
+        [80, 40, replayOnGrow], [60, 20, true]]) {
+        writes.length = 0;
+        terminal.columns = cols;
+        terminal.rows = rows;
+        editor.setText(`prompt-${cols}x${rows}`);
+        ui.renderNow();
+        const bytes = writes.join("");
+        assert.equal(bytes.includes("\x1b[3J"), replay, JSON.stringify({ env, cols, rows }));
+        assert.equal(bytes.includes("history-marker-0"), replay);
+        const recall = cols === 80 && rows === 40 && env.MOSH_VIEWPORT_RECALL && !env.TMUX;
+        if (recall) {
+          assert.ok(bytes.includes("\x1b[>2;20+z"));
+          assert.ok(bytes.includes("history-marker-111"));
+          assert.ok(!bytes.includes("history-marker-110"));
+        } else {
+          assert.ok(!bytes.includes("\x1b[>2;"));
+        }
+        assert.ok(bytes.includes(`prompt-${cols}x${rows}`));
+      }
+    }
+  } finally {
+    keys.forEach((key, i) => {
+      if (saved[i] === undefined) delete process.env[key];
+      else process.env[key] = saved[i];
+    });
+  }
+});
+
 test("streaming Markdown matches Pi's canonical render at syntax transitions", { skip: !installed }, async () => {
   const { Markdown, markdownTheme } = await modules();
   const style = { color: markdownTheme.italic, italic: true };

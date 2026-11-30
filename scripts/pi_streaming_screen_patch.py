@@ -46,7 +46,53 @@ def patch_tui(source: bytes) -> bytes:
     )
 
 
+def patch_mosh_grow(source: bytes) -> bytes:
+    source = replace(source, b'function isTermuxSession() {', b'''function supportsMoshRecall() {
+    return process.env.MOSH_VIEWPORT_RECALL === "1" &&
+        process.env.MOSH_NATIVE_TERMUX === "1" && !process.env.TMUX;
+}
+function isTermuxSession() {''')
+    source = replace(source, b'    beforeTerminalStop(options) {', br'''    beforeTerminalStop(options) {
+        if (supportsMoshRecall()) this.terminal.write("\x1b[>0+z");''')
+    source = replace(source, b'const fullRender = (clear) => {', b'const fullRender = (clear, recall = 0) => {')
+    source = replace(source, b'            if (clear) {\n                buffer += this.deleteKittyImages',
+        br'''            const top = recall ? Math.max(0, newLines.length - height) : 0;
+            if (supportsMoshRecall()) buffer += "\x1b[>1+z";
+            if (recall) {
+                buffer += `\x1b[>2;${recall}+z\x1b[H\x1b[2J`;
+            } else if (clear) {
+                buffer += this.deleteKittyImages''')
+    source = replace(source, b'''            for (let i = 0; i < newLines.length; i++) {
+                if (i > 0)''', b'''            for (let i = top; i < newLines.length; i++) {
+                if (i > top)''')
+    return replace(source, b'        if (heightChanged && !isTermuxSession() && !moshKeyboardShrink) {',
+        b'''        if (heightChanged && height > this.previousHeight && supportsMoshRecall() &&
+            !this.previousKittyImageIds.size && !newKittyImageIds.size) {
+            const top = Math.max(0, newLines.length - height);
+            const recall = this.previousViewportTop - top;
+            if (recall > 0 && recall <= height - this.previousHeight && recall <= 10000 &&
+                newLines.length >= height && newLines.slice(0, top).every((line, i) => line === this.previousLines[i])) {
+                fullRender(true, recall);
+                return;
+            }
+        }
+        if (heightChanged && !isTermuxSession() && !moshKeyboardShrink) {''')
+
+
+def patch_mosh_keyboard(source: bytes) -> bytes:
+    return patch_mosh_grow(replace(
+        source,
+        b"        if (heightChanged && !isTermuxSession()) {",
+        b'''        // A direct Termux Mosh client archives the displaced rows on shrink.
+        // On growth the remote framebuffer adds empty rows, so still redraw.
+        const moshKeyboardShrink = height < this.previousHeight &&
+            process.env.MOSH_NATIVE_TERMUX === "1" && !process.env.TMUX;
+        if (heightChanged && !isTermuxSession() && !moshKeyboardShrink) {''',
+    ))
+
+
 def patch_main_screen(source: bytes) -> bytes:
+    source = patch_mosh_keyboard(source)
     source = replace(
         source,
         b'import { TuiBase } from "./tui.js";',
