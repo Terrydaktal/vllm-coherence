@@ -2,7 +2,7 @@
 // renderers, and output truncation. Other platforms use the stock definitions.
 import { spawn } from "node:child_process";
 import { accessSync, constants, createReadStream, existsSync, statSync } from "node:fs";
-import { stat } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -163,6 +163,73 @@ async function readContext(file, ranges, signal, sdk) {
   }
 }
 
+// A spare rg pattern detects lone carriage returns even far before the match.
+// They change Pi's normalized row numbering. Retry the original search on those
+// inputs, on transcoded files, or whenever rg did not supply the entire window.
+async function searchWithContext(program, params, options, signal, sdk) {
+  const { root, directory, context, limit } = options;
+  const pattern = params.literal ? params.pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : params.pattern;
+  const args = ["--threads", ripgrepThreads(directory), "--max-count", String(limit), "--json",
+    "--line-number", "--color=never", "--hidden", "--context", String(context)];
+  if (params.ignoreCase) args.push("--ignore-case");
+  if (params.glob) args.push("--glob", params.glob);
+  args.push("-e", pattern, "-e", "(?-u:\\r[^\\n])", "--", root);
+
+  const matches = [], files = new Map();
+  let retry = false, lastWanted;
+  const { code, stopped, stderr } = await runLines(program, args, signal, line => {
+    let event;
+    try { event = JSON.parse(line); } catch { retry = true; return false; }
+    const data = event.data;
+    if (event.type === "end" && lastWanted && lastWanted.file === data.path?.text) return false;
+    if (event.type !== "context" && event.type !== "match") return;
+    const file = data.path?.text, number = data.line_number, text = data.lines?.text;
+    if (!file || !Number.isSafeInteger(number) || typeof text !== "string" ||
+        /\r(?!\n)|\n[\s\S]/.test(text) || !Number.isSafeInteger(data.absolute_offset)) {
+      retry = true; return false;
+    }
+    if (lastWanted && file !== lastWanted.file) return false;
+    let saved = files.get(file);
+    if (!saved) { saved = { rows: new Map() }; files.set(file, saved); }
+    saved.rows.set(number, sdk.truncateLine(text.replace(/\r?\n$/, "")));
+    saved.last = { number, end: data.absolute_offset + Buffer.byteLength(text), newline: text.endsWith("\n") };
+    if (event.type === "match" && matches.length < limit) {
+      matches.push({ file, number });
+      if (matches.length === limit) lastWanted = { file, number: number + context };
+    }
+    if (lastWanted && number >= lastWanted.number) return false;
+  });
+  if (retry) return;
+  if (!stopped && code !== 0 && code !== 1) throw new Error(stderr || `ripgrep exited with code ${code}`);
+  if (!matches.length) return result("No matches found");
+  const fileRows = new Map();
+  for (const [path, saved] of files) {
+    checkAbort(signal);
+    let file;
+    try {
+      file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+      const metadata = await file.stat();
+      if (!metadata.isFile()) return;
+      const head = Buffer.alloc(3);
+      const { bytesRead } = await file.read(head, 0, head.length, 0);
+      // rg strips UTF-8 BOMs and transcodes UTF-16 BOMs. SDK context uses raw UTF-8.
+      if ((bytesRead >= 2 && (head.readUInt16BE(0) === 0xfffe || head.readUInt16BE(0) === 0xfeff)) ||
+          (bytesRead === 3 && head.equals(Buffer.from([0xef, 0xbb, 0xbf])))) return;
+      if (saved.last.end === metadata.size) {
+        saved.lastLine = saved.last.number + Number(saved.last.newline);
+        if (saved.last.newline) saved.rows.set(saved.lastLine, sdk.truncateLine(""));
+      }
+      fileRows.set(path, saved.rows);
+    } catch { return; } finally { await file?.close(); }
+  }
+  for (const { file, number } of matches) {
+    const saved = files.get(file);
+    const end = Math.min(number + context, saved.lastLine ?? Infinity);
+    for (let row = Math.max(1, number - context); row <= end; row++) if (!saved.rows.has(row)) return;
+  }
+  return formatMatches(matches, fileRows, matches.length === limit, options, sdk);
+}
+
 export async function searchContents(program, params, cwd, signal, sdk) {
   checkAbort(signal);
   const root = resolveSearchPath(params.path, cwd);
@@ -171,6 +238,10 @@ export async function searchContents(program, params, cwd, signal, sdk) {
   catch { throw new Error(`Path not found: ${root}`); }
   const context = Math.max(0, params.context ?? 0);
   const limit = Math.max(1, params.limit ?? 100);
+  if (context > 0 && (2 * context + 1) * limit <= 8192 && !process.env.RIPGREP_CONFIG_PATH && !/[\r\n]/.test(params.pattern)) {
+    const fast = await searchWithContext(program, params, { root, directory, context, limit }, signal, sdk);
+    if (fast) return fast;
+  }
   // Workers can buffer a file's output until EOF. This per-file ceiling lets
   // rg stop reading as soon as that file could satisfy the global match limit.
   const args = ["--threads", ripgrepThreads(directory), "--max-count", String(limit),
@@ -213,8 +284,12 @@ export async function searchContents(program, params, cwd, signal, sdk) {
     checkAbort(signal);
     fileRows.set(file, await readContext(file, windows, signal, sdk));
   }
+  return formatMatches(matches, fileRows, stopped, { context, limit, root, directory }, sdk);
+}
+
+function formatMatches(matches, fileRows, limitReached, { context, limit, root, directory }, sdk) {
   const output = [], details = {}, notices = [];
-  if (stopped) {
+  if (limitReached) {
     details.matchLimitReached = limit;
     notices.push(`${limit} matches limit reached. Use limit=${limit * 2} for more, or refine pattern`);
   }

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { activateCanonicalTools, canonicalToolName, canonicalizeToolMessages } from "./qwen-tool-names.mjs";
 import { withSearchWrappers } from "./qwen-shell-search-wrappers.mjs";
 import { withFilesOnlySearch } from "./qwen-files-only-search.mjs";
+import { readIndexedTextPage } from "./qwen-indexed-read.mjs";
 import { findPaths, searchContents, searchExecutable } from "./qwen-dedicated-search.mjs";
 
 const searchFormatting = { DEFAULT_MAX_BYTES, truncateHead, truncateLine, formatSize };
@@ -46,7 +47,11 @@ export default function namedTools(pi: ExtensionAPI) {
         : definition.name === "grep" ? "Search repository text using ripgrep with a narrow path, optional literal pattern and bounded matches"
         : definition.promptSnippet && namedGuidance(definition.promptSnippet),
       promptGuidelines: [...(definition.promptGuidelines?.map(namedGuidance) ?? []), ...guidelines],
-      execute: (id, params, signal, onUpdate, ctx) => {
+      execute: async (id, params, signal, onUpdate, ctx) => {
+        if (definition.name === "read" && ctx.model?.provider === "qwen-r9700" && process.platform === "linux") {
+          const page = await readIndexedTextPage(params, ctx.cwd, signal, searchFormatting);
+          if (page) return page;
+        }
         // Other platforms, missing local tools, and unusual numeric inputs keep
         // the SDK's platform-specific resolution, download, and error handling.
         if (process.platform === "linux" && ctx.model?.provider === "qwen-r9700" &&

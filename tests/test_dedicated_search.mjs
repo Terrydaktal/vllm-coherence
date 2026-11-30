@@ -24,6 +24,10 @@ test("rg tool preserves actual Pi matches, truncation, overlapping and trailing 
   const cases = [
     ["adjacent", "a\nHIT one\nHIT two\nb\n", [0, 1, 2], 100],
     ["disjoint", "HIT one\n" + "unmatched\n".repeat(15000) + "HIT two\n", [0, 1, 3], 2],
+    ["lone-cr-outside-window", "unseen\rpiece\n" + "row\n".repeat(100) + "HIT\nafter", [1, 3], 2],
+    ["crlf-only", "zero\r\nHIT\r\nbottom\r\n", [1, 3], 1],
+    ["only-bom", "\ufeffHIT\ngood\n", [1, 3], 2],
+    ["lone-cr-eof", "first\nHIT\r", [1, 3], 2],
     ["last-only", "a\nHIT one\nHIT two\ncontext after matches\n", [1, 3], 1],
     ["cr-bom", "\ufeffline one\rline two\nHIT\r\nlast\r", [0, 1, 2], 3],
     ["bare-cr-at-chunk-end", "a".repeat(65535) + "\r\nHIT\nlast", [1], 1],
@@ -41,11 +45,17 @@ test("rg tool preserves actual Pi matches, truncation, overlapping and trailing 
       assert.deepEqual(await searchContents("rg", args, root, undefined, formatting), expected, path + "/" + context);
     }
   }
+  for (const literal of [true, false]) {
+    const path = "regex-symbols";
+    await writeFile(join(root, path), "before\n[a.b]\naxb\nafter");
+    const args = { path, pattern: "[a.b]", literal, context: 1, limit: 8 };
+    assert.deepEqual(await searchContents("rg", args, root, undefined, formatting), await native.execute("sdk", args));
+  }
   await assert.rejects(searchContents("rg", { path: ".", pattern: "[" }, root, undefined, formatting), /regex parse error/);
   await assert.rejects(searchContents("rg", { path: "missing", pattern: "x" }, root, undefined, formatting), /Path not found/);
 });
 
-test("one early hit with trailing context reads only a bounded prefix of a large file", linuxSdk, async t => {
+test("one early hit with trailing context uses the rg window without rescanning a large file", linuxSdk, async t => {
   const root = await fixture(t), formatting = await sdk();
   const path = join(root, "large.txt");
   await writeFile(path, "needle\nsecond\nthird\n" + "0123456789012345678901234567890\n".repeat(262144));
@@ -61,8 +71,7 @@ test("one early hit with trailing context reads only a bounded prefix of a large
   const args = { pattern: "needle", path, context: 2, limit: 1 };
   const actual = await searchContents("rg", args, root, undefined, formatting);
   assert.deepEqual(actual, await formatting.createGrepToolDefinition(root).execute("native", args));
-  assert.equal(reads.length, 1);
-  assert.ok(reads[0].bytesRead > 0 && reads[0].bytesRead <= 256 * 1024);
+  assert.equal(reads.length, 0, "no extra file stream for the matched rows");
 });
 
 test("fd and rg choose workers without an extra executable invocation, keep Pi native outputs and handle aborts", linuxSdk, async t => {
@@ -117,4 +126,42 @@ test("fd and rg choose workers without an extra executable invocation, keep Pi n
   assert.ok(calls[4].startsWith("--threads 1 "));
   assert.ok(calls.slice(5).every(c => c.startsWith("--threads " + Math.min(4, availableParallelism()) + " ")));
   assert.ok(calls.every(c => !c.includes("--version")));
+});
+
+
+test("large text pages match the installed SDK through changes and unsupported cases", linuxSdk, async t => {
+  const root = await fixture(t), formatting = await sdk();
+  const { readIndexedTextPage } = await import("../integrations/pi/qwen-indexed-read.mjs");
+  const native = formatting.createReadToolDefinition(root), path = "transcript.txt", file = join(root, path);
+  const good = "✓" + "word ".repeat(12) + "\r\n";
+  const base = good.repeat(25000) + "trailing row\n";
+  await writeFile(file, base);
+  const params = { path, offset: 23002, limit: 50 };
+  const oracle = args => native.execute("sdk", args);
+  const read = (args, signal) => readIndexedTextPage(args, root, signal, formatting);
+  assert.equal(await read(params), undefined, "first read stays native");
+  for (const [offset, limit] of [[1,2], [128,2000], [8385,1], [23002,50], [25000,4], [25002,1]]) {
+    const args = { path, offset, limit };
+    const got = await read(args);
+    if (offset === 128) assert.equal(got, undefined, "byte-truncated pages retain SDK output and metadata");
+    else assert.deepEqual(got, await oracle(args));
+  }
+  const ctl = new AbortController(); ctl.abort();
+  await assert.rejects(read(params, ctl.signal), /aborted/);
+  for (const illegal of [{ offset:0 }, { offset:99999 }, { limit:0 }, { limit:2.5 }, { limit:undefined }, { path:"@"+path }]) {
+    assert.equal(await read({ ...params, ...illegal }), undefined);
+  }
+  const changed = base.replaceAll("word", "TERM");
+  await writeFile(file, changed); // Same size, same path, new contents.
+  assert.equal(await read(params), undefined);
+  assert.deepEqual(await read(params), await oracle(params));
+  const replacement = join(root, "replacement.txt");
+  await writeFile(replacement, Buffer.concat([Buffer.from(changed), Buffer.from([0xff, 0x61, 10])]));
+  await fs.promises.rename(replacement, file);
+  const last = { path, offset:25002, limit:2 };
+  assert.equal(await read(last), undefined);
+  assert.deepEqual(await read(last), await oracle(last));
+  await writeFile(file, Buffer.concat([Buffer.from("GIF89a"), Buffer.alloc(2*1024*1024)]));
+  assert.equal(await read(params), undefined);
+  assert.equal(await read(params), undefined, "magic, independent of extension, delegates to Pi's image processing");
 });
