@@ -28,6 +28,19 @@ const modules = async () => {
 const line = (index) => "Step " + index + " checks the **input** and records the result in the cache.";
 const thinking = (text) => ({ role: "assistant", content: [{ type: "thinking", thinking: text }] });
 
+test("startup renders the transcript and trust warning without a compaction count banner", { skip: !installed }, async () => {
+  const { InteractiveMode } = await load("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
+  const entries = [{ type: "compaction", id: "saved-compaction" }];
+  const calls = [];
+  InteractiveMode.prototype.renderInitialMessages.call({
+    sessionManager: { buildContextEntries: () => entries, getEntries: () => entries },
+    renderSessionEntries: (entries, options) => calls.push([entries, options]),
+    renderProjectTrustWarningIfNeeded: () => calls.push("trust"),
+    showStatus: (status) => calls.push(status),
+  });
+  assert.deepEqual(calls, [[entries, { updateFooter: true, populateHistory: true }], "trust"]);
+});
+
 test("Radiance block backgrounds, padding and footers follow streaming, completion and reload", { skip: !installed }, async () => {
   const { AssistantMessageComponent, Container, Editor, markdownTheme, theme } = await modules();
   const component = new AssistantMessageComponent(undefined, false, markdownTheme);

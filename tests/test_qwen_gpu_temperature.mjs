@@ -16,7 +16,7 @@ const foreground = {
 	error: "\x1b[38;5;167m",
 };
 const orange = "\x1b[38;5;208m";
-const theme = { getFgAnsi(color) {
+const theme = { fg(color, text) { return `${this.getFgAnsi(color)}${text}\x1b[39m`; }, getFgAnsi(color) {
 	assert.ok(Object.hasOwn(foreground, color), `unknown theme color ${color}`);
 	return foreground[color];
 } };
@@ -30,7 +30,7 @@ test("temperature samples are validated and formatted with both AMD sensors", ()
 		junction_millicelsius: 36_000,
 		fan_percent: 25,
 	}), now);
-	assert.equal(formatTemperatureStatus(sample), "36°C · 34.5°C · 25%");
+	assert.equal(formatTemperatureStatus(sample), "\u00a036°C · 34°C · 25%");
 	assert.throws(() => parseTemperatureSample(JSON.stringify({ ...sample, observed_at_ms: now - 20_000 }), now),
 		/stale/);
 	assert.throws(() => parseTemperatureSample(JSON.stringify({ ...sample, fan_percent: 101 }), now), /invalid/);
@@ -39,7 +39,7 @@ test("temperature samples are validated and formatted with both AMD sensors", ()
 		schema: "urn:qwen-r9700:gpu-temperature:v1",
 		fan_percent: undefined,
 	}), now);
-	assert.equal(formatTemperatureStatus(legacy), "36°C · 34.5°C");
+	assert.equal(formatTemperatureStatus(legacy), "\u00a036°C · 34°C");
 });
 
 test("Memory used/total GiB is shown after the fan without a repeated label and invalid pairs are rejected", () => {
@@ -50,11 +50,11 @@ test("Memory used/total GiB is shown after the fan without a repeated label and 
 		vram_used_bytes: 28.5 * 1024 ** 3, vram_total_bytes: 32 * 1024 ** 3,
 	};
 	assert.equal(formatTemperatureStatus(parseTemperatureSample(JSON.stringify(sample), now)),
-		"99°C · 56°C · 80% · 28.5 / 32.0 GiB");
+		"\u00a099°C · 56°C · 80% · 28.5 / 32.0 GiB");
 	assert.equal(formatTemperatureStatus(parseTemperatureSample(JSON.stringify({ ...sample,
-		vram_used_bytes: 0 }), now)), "99°C · 56°C · 80% · 0.0 / 32.0 GiB");
+		vram_used_bytes: 0 }), now)), "\u00a099°C · 56°C · 80% · 0.0 / 32.0 GiB");
 	assert.equal(formatTemperatureStatus(parseTemperatureSample(JSON.stringify({ ...sample,
-		vram_used_bytes: null, vram_total_bytes: null }), now)), "99°C · 56°C · 80%");
+		vram_used_bytes: null, vram_total_bytes: null }), now)), "\u00a099°C · 56°C · 80%");
 	for (const pair of [
 		{ vram_used_bytes: -1 }, { vram_used_bytes: 33 * 1024 ** 3 },
 		{ vram_total_bytes: 0 }, { vram_total_bytes: null }, { vram_used_bytes: null },
@@ -63,14 +63,15 @@ test("Memory used/total GiB is shown after the fan without a repeated label and 
 	]) assert.throws(() => parseTemperatureSample(JSON.stringify({ ...sample, ...pair }), now), /invalid/);
 });
 
-test("temperature, fan and VRAM values stay compact without reserved blank columns", () => {
+test("the junction temperature retains its width while edge, fan and VRAM values stay compact", () => {
 	const sample = { junction_millicelsius: 91_000, edge_millicelsius: 41_000, fan_percent: 29,
 		vram_used_bytes: Math.round(31.8 * 1024 ** 3), vram_total_bytes: Math.round(31.9 * 1024 ** 3) };
 	const status = formatTemperatureStatus(sample);
-	assert.equal(status, "91°C · 41°C · 29% · 31.8 / 31.9 GiB");
-	assert.doesNotMatch(status, /\u00a0| {2}/);
+	assert.equal(status, "\u00a091°C · 41°C · 29% · 31.8 / 31.9 GiB");
+	assert.equal(formatTemperatureStatus({ ...sample, junction_millicelsius: 100_000,
+		edge_millicelsius: 8_999 }), "100°C · 8°C · 29% · 31.8 / 31.9 GiB");
 	assert.equal(formatTemperatureStatus({ ...sample, fan_percent: 9,
-		vram_used_bytes: Math.round(9.9 * 1024 ** 3) }), "91°C · 41°C · 9% · 9.9 / 31.9 GiB");
+		vram_used_bytes: Math.round(9.9 * 1024 ** 3) }), "\u00a091°C · 41°C · 9% · 9.9 / 31.9 GiB");
 });
 
 test("each temperature uses its measured threshold and restores the dim foreground", () => {
@@ -78,21 +79,22 @@ test("each temperature uses its measured threshold and restores the dim foregrou
 		fan_percent: 89, vram_used_bytes: 28.5 * 1024 ** 3, vram_total_bytes: 32 * 1024 ** 3 };
 	const otherReadings = " · 89% · 28.5 / 32.0 GiB";
 	for (const [value, text, color] of [
-		[99_999, "100.0°C", ""],
+		[99_999, "99°C", ""],
 		[100_000, "100°C", foreground.warning],
-		[100_001, "100.0°C", foreground.warning],
-		[104_999, "105.0°C", foreground.warning],
+		[100_001, "100°C", foreground.warning],
+		[104_999, "104°C", foreground.warning],
 		[105_000, "105°C", orange],
-		[105_001, "105.0°C", orange],
-		[109_999, "110.0°C", orange],
+		[105_001, "105°C", orange],
+		[109_999, "109°C", orange],
 		[110_000, "110°C", foreground.error],
-		[110_001, "110.0°C", foreground.error],
+		[110_001, "110°C", foreground.error],
 	]) {
 		const reading = color ? `${color}${text}${foreground.dim}` : text;
+		const junctionReading = color ? reading : `\u00a0${reading}`;
 		assert.equal(formatTemperatureStatus({ ...sample, junction_millicelsius: value }, theme),
-			`${reading} · 90°C${otherReadings}`, `junction at ${value} m°C`);
+			`${junctionReading} · 90°C${otherReadings}`, `junction at ${value} m°C`);
 		assert.equal(formatTemperatureStatus({ ...sample, edge_millicelsius: value }, theme),
-			`90°C · ${reading}${otherReadings}`, `edge at ${value} m°C`);
+			`\u00a090°C · ${reading}${otherReadings}`, `edge at ${value} m°C`);
 	}
 	assert.equal(formatTemperatureStatus({ ...sample, junction_millicelsius: 110_000, edge_millicelsius: 106_000 }),
 		`110°C · 106°C${otherReadings}`);
@@ -163,7 +165,7 @@ test("extension uses one tmpfs client heartbeat and clears it on shutdown", (t) 
 		ui: { theme, setStatus(key, value) { statuses.push([key, value]); } },
 	};
 	handlers.get("session_start")({}, ctx);
-	assert.equal(statuses.at(-1)[1], "40°C · 35°C · 31% · 28.5 / 32.0 GiB");
+	assert.equal(statuses.at(-1)[1], "\u00a040°C · 35°C · 31% · 28.5 / 32.0 GiB");
 	assert.equal(refreshIntervalMs, 100);
 	assert.equal(readdirSync(clients).length, 1);
 	assert.ok(statuses.some(([key, value]) => key === "qwen-cache-residency" && value === coverage));
@@ -176,7 +178,7 @@ test("extension uses one tmpfs client heartbeat and clears it on shutdown", (t) 
 	now += 500;
 	refreshCallback();
 	assert.deepEqual(statuses.at(-1), ["qwen-cache-residency", coverage]);
-	assert.equal(statuses.filter(([key]) => key === "qwen-gpu-temperature").at(-1)[1], "40°C · 35°C · 31% · 28.5 / 32.0 GiB");
+	assert.equal(statuses.filter(([key]) => key === "qwen-gpu-temperature").at(-1)[1], "\u00a040°C · 35°C · 31% · 28.5 / 32.0 GiB");
 	now += 500;
 	refreshCallback();
 	assert.deepEqual(statuses.at(-1), ["qwen-gpu-temperature",

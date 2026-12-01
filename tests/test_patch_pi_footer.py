@@ -38,7 +38,19 @@ def configure_fixture(api: dict[str, object], root: Path) -> tuple[Path, bytes]:
     telemetry_separators = b"inline-cache-then-temperature-with-middle-dots\n"
     telemetry_footer = spaced_footer.replace(grouped, telemetry_separators)
     styled_separators = b"inline-cache-then-temperature-with-default-foreground-dots\n"
-    patched = telemetry_footer.replace(telemetry_separators, styled_separators)
+    styled_footer = telemetry_footer.replace(telemetry_separators, styled_separators)
+    compact_usage = b"inline-cache-then-temperature-with-compact-usage\n"
+    usage_footer = styled_footer.replace(styled_separators, compact_usage)
+    compaction_count = b"inline-cache-then-temperature-with-compact-usage-and-compaction-count\n"
+    compaction_count_footer = usage_footer.replace(compact_usage, compaction_count)
+    styled_usage = b"inline-cache-then-temperature-with-compact-usage-and-compaction-count-and-styled-usage\n"
+    styled_usage_footer = compaction_count_footer.replace(compaction_count, styled_usage)
+    neutral_auto = b"inline-cache-then-temperature-with-neutral-auto\n"
+    neutral_footer = styled_usage_footer.replace(styled_usage, neutral_auto)
+    three_rows = b"three-radiance-footer-rows\n"
+    three_rows_footer = neutral_footer.replace(neutral_auto, three_rows)
+    flowing = b"flowing-radiance-footer\n"
+    patched = three_rows_footer.replace(three_rows, flowing)
     globals_ = api["run"].__globals__
     globals_.update(
         {
@@ -53,6 +65,12 @@ def configure_fixture(api: dict[str, object], root: Path) -> tuple[Path, bytes]:
             "PREFILL_SHA256": hashlib.sha256(prefill_footer).hexdigest(),
             "SPACING_SHA256": hashlib.sha256(spaced_footer).hexdigest(),
             "TELEMETRY_SEPARATOR_SHA256": hashlib.sha256(telemetry_footer).hexdigest(),
+            "STYLED_SEPARATOR_SHA256": hashlib.sha256(styled_footer).hexdigest(),
+            "USAGE_LABELS_SHA256": hashlib.sha256(usage_footer).hexdigest(),
+            "COMPACTION_COUNT_SHA256": hashlib.sha256(compaction_count_footer).hexdigest(),
+            "USAGE_AND_REASONING_SEPARATOR_SHA256": hashlib.sha256(styled_usage_footer).hexdigest(),
+            "AUTO_INDICATOR_SHA256": hashlib.sha256(neutral_footer).hexdigest(),
+            "RADIANCE_ROWS_SHA256": hashlib.sha256(three_rows_footer).hexdigest(),
             "PATCHED_SHA256": hashlib.sha256(patched).hexdigest(),
             "CONTEXT_OLD": context_old,
             "CONTEXT_NEW": context_new,
@@ -67,6 +85,12 @@ def configure_fixture(api: dict[str, object], root: Path) -> tuple[Path, bytes]:
             "SPACING_REPLACEMENTS": ((prefill_context_new, spaced_context_new),),
             "TELEMETRY_SEPARATOR_REPLACEMENTS": ((grouped, telemetry_separators),),
             "SEPARATOR_STYLE_REPLACEMENTS": ((telemetry_separators, styled_separators),),
+            "USAGE_LABEL_REPLACEMENTS": ((styled_separators, compact_usage),),
+            "COMPACTION_COUNT_REPLACEMENTS": ((compact_usage, compaction_count),),
+            "USAGE_AND_REASONING_SEPARATOR_REPLACEMENTS": ((compaction_count, styled_usage),),
+            "AUTO_INDICATOR_REPLACEMENTS": ((styled_usage, neutral_auto),),
+            "RADIANCE_ROW_REPLACEMENTS": ((neutral_auto, three_rows),),
+            "FLOWING_RADIANCE_REPLACEMENTS": ((three_rows, flowing),),
         }
     )
     target = root / relative
@@ -106,6 +130,21 @@ def test_footer_patch_upgrades_base_and_legacy_states_idempotently(tmp_path: Pat
     api["run"](tmp_path, apply=True)
     assert target.read_bytes() == expected
     api["run"](tmp_path, apply=False)
+
+    target.write_bytes(b"context-new-with-live-compaction-and-prefill-and-spacing\none-continuous-footer\ninline-cache-then-temperature-with-default-foreground-dots\n")
+    api["run"](tmp_path, apply=True)
+    assert target.read_bytes() == expected
+    api["run"](tmp_path, apply=False)
+
+    for previous in (b"inline-cache-then-temperature-with-compact-usage",
+                     b"inline-cache-then-temperature-with-compact-usage-and-compaction-count",
+                     b"inline-cache-then-temperature-with-compact-usage-and-compaction-count-and-styled-usage",
+                     b"inline-cache-then-temperature-with-neutral-auto",
+                     b"three-radiance-footer-rows"):
+        target.write_bytes(expected.replace(b"flowing-radiance-footer", previous))
+        api["run"](tmp_path, apply=True)
+        assert target.read_bytes() == expected
+        api["run"](tmp_path, apply=False)
 
     target.write_bytes(b"context-new\ntruncate-footer\n")
     api["run"](tmp_path, apply=True)

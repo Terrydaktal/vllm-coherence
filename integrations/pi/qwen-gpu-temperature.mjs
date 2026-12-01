@@ -72,9 +72,10 @@ export function parseTemperatureSample(text, now = Date.now()) {
 	return sample;
 }
 
-function formatMilliCelsius(value, theme) {
-	const degrees = value / 1_000;
-	const text = `${Number.isInteger(degrees) ? degrees.toFixed(0) : degrees.toFixed(1)}°C`;
+function formatMilliCelsius(value, theme, minDigits = 1) {
+	// Keep the reserved columns attached to the reading when the footer wraps.
+	const degrees = String(Math.trunc(value / 1_000)).padStart(minDigits, "\u00a0");
+	const text = `${degrees}°C`;
     if (!theme || value < 100_000) return text;
 	const color = value >= 110_000 ? theme.getFgAnsi("error")
         : value >= 105_000 ? "\x1b[38;5;208m" : theme.getFgAnsi("warning");
@@ -83,7 +84,7 @@ function formatMilliCelsius(value, theme) {
 }
 
 export function formatTemperatureStatus(sample, theme) {
-	const temperatures = `${formatMilliCelsius(sample.junction_millicelsius, theme)} · ` +
+	const temperatures = `${formatMilliCelsius(sample.junction_millicelsius, theme, 3)} · ` +
 		formatMilliCelsius(sample.edge_millicelsius, theme);
 	const parts = [temperatures];
 	if (Number.isSafeInteger(sample.fan_percent)) parts.push(`${sample.fan_percent}%`);

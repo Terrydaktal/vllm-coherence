@@ -75,7 +75,7 @@ export function formatCacheBreakdown(value, preview, contextTokens, theme) {
   // the count when the footer wraps. Reserve the common live 0–999 range.
   const coldCount = (tokens, fullyCold) => {
     const text = number(tokens);
-    const padding = "\u00a0".repeat(Math.max(0, 3 - text.length));
+    const padding = "\u00a0".repeat(Math.max(0, 5 - text.length));
     const color = fullyCold && tokens > 0 ? "error" : tokens > 10_000 ? "warning" : undefined;
     return padding + (color ? theme?.fg(color, text) ?? text : text);
   };

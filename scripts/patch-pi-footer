@@ -30,7 +30,13 @@ COMPACTION_SHA256 = "63abd2d76e3f5b69d0e910259debc95ff190023ed7c3e4e8b09634fc713
 PREFILL_SHA256 = "22c4f86c6394631b3c95f59580cc9cd157f0987f4a358faa1d8d8d6d64464b88"
 SPACING_SHA256 = "748c91eb687f47d848d907d92dfd04a28cfe6154df2c5d66ef8b403bb6deb390"
 TELEMETRY_SEPARATOR_SHA256 = "7fa9916d4efe3c7b814d492fc87c4930556ce71ee2751ad40d4d834f2dc1e88b"
-PATCHED_SHA256 = "a7e06b7bfea3c77bb13d044ec0e778de3cae2a0f5451ae3b74b20d97c9c77af5"
+STYLED_SEPARATOR_SHA256 = "a7e06b7bfea3c77bb13d044ec0e778de3cae2a0f5451ae3b74b20d97c9c77af5"
+USAGE_LABELS_SHA256 = "7f9b74efb6099e7d4b27879caa3809fd78df7fd5a930103be5117d922c0aa058"
+COMPACTION_COUNT_SHA256 = "513dfdbf480de6e18fcb96c06a8812ea33f8721970e1490987cde2eba231453c"
+USAGE_AND_REASONING_SEPARATOR_SHA256 = "4192fce9690550ad7c01adc0c0c333d5a446932f340b1b6cd0aa99e79de3724d"
+AUTO_INDICATOR_SHA256 = "9346972133ef2dc7ba102e24931b1e3817339879e54462c96b7fa80f6a398346"
+RADIANCE_ROWS_SHA256 = "dec2a94cdac03ca028a3816579c91bd9d99a9a2a29138cbcf118db701fbac689"
+PATCHED_SHA256 = "2b76f27c82e874bbc7327eb558bcdce45f960b2e9aac9ad9a0327e9fded3c11b"
 PREVIOUS_PATCHED_SHA256 = "35ae96eed317a4245cccb6d33c14896c3b39cbca73bdf31c6f756b516264caf0"
 
 CONTEXT_OLD = b"""        const contextPercentDisplay = contextPercent === "?"
@@ -397,6 +403,216 @@ SEPARATOR_STYLE_REPLACEMENTS = (
 )
 
 
+USAGE_LABEL_REPLACEMENTS = (
+    (
+        b"""        const usageTotals = createUsageTotals();
+        let latestCacheHitRate;
+        for (const entry of this.session.sessionManager.getEntries()) {
+""",
+        b"""        const usageTotals = createUsageTotals();
+        for (const entry of this.session.sessionManager.getEntries()) {
+""",
+    ),
+    (
+        b"""                addUsageToTotals(usageTotals, entry.message.usage);
+                const latestPromptTokens = entry.message.usage.input + entry.message.usage.cacheRead + entry.message.usage.cacheWrite;
+                latestCacheHitRate =
+                    latestPromptTokens > 0 ? (entry.message.usage.cacheRead / latestPromptTokens) * 100 : undefined;
+            }
+            else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
+""",
+        b"""                addUsageToTotals(usageTotals, entry.message.usage);
+            }
+            else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
+""",
+    ),
+    (
+        b"""        if (usageTotals.input)
+            statsParts.push(`\xe2\x86\x91${formatTokens(usageTotals.input)}`);
+        if (usageTotals.output)
+            statsParts.push(`\xe2\x86\x93${formatTokens(usageTotals.output)}`);
+        if (usageTotals.cacheRead)
+            statsParts.push(`R${formatTokens(usageTotals.cacheRead)}`);
+        if (usageTotals.cacheWrite)
+            statsParts.push(`W${formatTokens(usageTotals.cacheWrite)}`);
+        if ((usageTotals.cacheRead > 0 || usageTotals.cacheWrite > 0) && latestCacheHitRate !== undefined) {
+            statsParts.push(`CH${latestCacheHitRate.toFixed(1)}%`);
+        }
+""",
+        b"""        const uncachedInput = usageTotals.input + usageTotals.cacheWrite;
+        if (usageTotals.cacheRead)
+            statsParts.push(`c${formatTokens(usageTotals.cacheRead)}`);
+        if (uncachedInput)
+            statsParts.push(`u${formatTokens(uncachedInput)}`);
+        if (usageTotals.output)
+            statsParts.push(`o${formatTokens(usageTotals.output)}`);
+""",
+    ),
+)
+
+
+COMPACTION_COUNT_REPLACEMENTS = (
+    (
+        b"        const usageTotals = createUsageTotals();\n",
+        b"        const usageTotals = createUsageTotals();\n        let compactionCount = 0;\n",
+    ),
+    (
+        b"""            else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+                addUsageToTotals(usageTotals, entry.usage);
+            }
+""",
+        b"""            else if (entry.type === "compaction") {
+                compactionCount += 1;
+                if (entry.usage) addUsageToTotals(usageTotals, entry.usage);
+            }
+            else if (entry.type === "branch_summary" && entry.usage) {
+                addUsageToTotals(usageTotals, entry.usage);
+            }
+""",
+    ),
+    (
+        b'        const autoIndicator = this.autoCompactEnabled ? " (auto)" : "";\n',
+        b'        const autoIndicator = this.autoCompactEnabled ? ` auto (${compactionCount})` : "";\n',
+    ),
+)
+
+
+USAGE_AND_REASONING_SEPARATOR_REPLACEMENTS = (
+    (
+        b'            statsParts.push("\xe2\x80\xa2", ...usageParts);\n',
+        b'            statsParts.push("\xc2\xb7", ...usageParts);\n',
+    ),
+    (
+        b"""        const footer = [theme.fg("dim", sanitizeStatusText(pwd)), styledStats,
+            theme.fg("dim", sanitizeStatusText(model)),
+            thinking ? theme.fg("dim", sanitizeStatusText(thinking)) : "", ...statuses]
+""",
+        b"""        const modelStatus = sanitizeStatusText(model) + (thinking ? ` \xc2\xb7 ${sanitizeStatusText(thinking)}` : "");
+        const footer = [theme.fg("dim", sanitizeStatusText(pwd)), styledStats,
+            theme.fg("dim", modelStatus), ...statuses]
+""",
+    ),
+)
+
+
+AUTO_INDICATOR_REPLACEMENTS = (
+    (
+        b'        const autoIndicator = this.autoCompactEnabled ? ` auto (${compactionCount})` : "";\n',
+        b'        const autoIndicator = this.autoCompactEnabled ? `auto (${compactionCount})` : "";\n',
+    ),
+    (
+        b'            `${contextCount} / ${contextLimit} (${percentDisplay}%)${autoIndicator}`;\n',
+        b'            `${contextCount} / ${contextLimit} (${percentDisplay}%)`;\n',
+    ),
+    (
+        b"        statsParts.push(contextPercentStr);\n",
+        b"        statsParts.push(contextPercentStr);\n        if (autoIndicator) statsParts.push(autoIndicator);\n",
+    ),
+)
+
+
+RADIANCE_ROW_REPLACEMENTS = (
+    (
+        b"""        if (typeof cacheResidencyStatus === \"string\" && cacheResidencyStatus.trim().length > 0) {
+            statsParts.push(\"\xc2\xb7\", sanitizeStatusText(cacheResidencyStatus, true));
+        }
+        if (typeof gpuTemperatureStatus === \"string\" && gpuTemperatureStatus.trim().length > 0) {
+            statsParts.push(\"\xc2\xb7\", sanitizeStatusText(gpuTemperatureStatus, true));
+        }
+""",
+        b"""        const radiance = state.model?.provider === \"qwen-r9700\";
+        const telemetryParts = [];
+        if (typeof cacheResidencyStatus === \"string\" && cacheResidencyStatus.trim().length > 0) {
+            telemetryParts.push(sanitizeStatusText(cacheResidencyStatus, true));
+        }
+        if (typeof gpuTemperatureStatus === \"string\" && gpuTemperatureStatus.trim().length > 0) {
+            telemetryParts.push(sanitizeStatusText(gpuTemperatureStatus, true));
+        }
+        if (!radiance) {
+            for (const status of telemetryParts) statsParts.push(\"\xc2\xb7\", status);
+        }
+""",
+    ),
+    (
+        b"""        // One continuous footer. Only terminal width creates a new physical row.
+        const modelStatus = sanitizeStatusText(model) + (thinking ? ` \xc2\xb7 ${sanitizeStatusText(thinking)}` : \"\");
+        const footer = [theme.fg(\"dim\", sanitizeStatusText(pwd)), styledStats,
+            theme.fg(\"dim\", modelStatus), ...statuses]
+            .filter((part) => part.length > 0).join(\" \xc2\xb7 \");
+        return wrapTextWithAnsi(footer, Math.max(1, width));
+""",
+        b"""        const modelStatus = sanitizeStatusText(model) + (thinking ? ` \xc2\xb7 ${sanitizeStatusText(thinking)}` : \"\");
+        const workspace = theme.fg(\"dim\", sanitizeStatusText(pwd));
+        const modelParts = [theme.fg(\"dim\", modelStatus), ...statuses];
+        const footerWidth = Math.max(1, width);
+        if (radiance) {
+            const telemetry = telemetryParts.map((part) => theme.fg(\"dim\", part)).join(\" \xc2\xb7 \");
+            const rows = [[workspace, styledStats].join(\" \xc2\xb7 \"), telemetry, modelParts.join(\" \xc2\xb7 \")];
+            return rows.flatMap((row) => wrapTextWithAnsi(row, footerWidth));
+        }
+        const footer = [workspace, styledStats, ...modelParts]
+            .filter((part) => part.length > 0).join(\" \xc2\xb7 \");
+        return wrapTextWithAnsi(footer, footerWidth);
+""",
+    ),
+)
+
+
+FLOWING_RADIANCE_REPLACEMENTS = (
+    (
+        b'import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";',
+        b'import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";',
+    ),
+    (
+        b"""        let model = modelName;
+        const thinkingLevel = state.model?.reasoning ? state.thinkingLevel || \"off\" : \"\";
+        const thinking = thinkingLevel === \"off\" ? \"thinking off\" : thinkingLevel;
+        if (this.footerData.getAvailableProviderCount() > 1 && state.model) {
+            model = `(${state.model.provider}) ${model}`;
+        }
+""",
+        b"""        const providerTag = this.footerData.getAvailableProviderCount() > 1 && state.model
+            ? `(${state.model.provider})` : \"\";
+        const model = providerTag ? `${providerTag} ${modelName}` : modelName;
+        const thinkingLevel = state.model?.reasoning ? state.thinkingLevel || \"off\" : \"\";
+        const thinking = thinkingLevel === \"off\" ? \"thinking off\" : thinkingLevel;
+""",
+    ),
+    (
+        b"""        const modelStatus = sanitizeStatusText(model) + (thinking ? ` \xc2\xb7 ${sanitizeStatusText(thinking)}` : \"\");
+        const workspace = theme.fg(\"dim\", sanitizeStatusText(pwd));
+        const modelParts = [theme.fg(\"dim\", modelStatus), ...statuses];
+        const footerWidth = Math.max(1, width);
+        if (radiance) {
+            const telemetry = telemetryParts.map((part) => theme.fg(\"dim\", part)).join(\" \xc2\xb7 \");
+            const rows = [[workspace, styledStats].join(\" \xc2\xb7 \"), telemetry, modelParts.join(\" \xc2\xb7 \")];
+            return rows.flatMap((row) => wrapTextWithAnsi(row, footerWidth));
+        }
+""",
+        b"""        const thinkingStatus = thinking ? ` \xc2\xb7 ${sanitizeStatusText(thinking)}` : \"\";
+        const workspace = theme.fg(\"dim\", sanitizeStatusText(pwd));
+        const footerWidth = Math.max(1, width);
+        if (radiance) {
+            const telemetry = telemetryParts.map((part) => theme.fg(\"dim\", part));
+            const prefix = [workspace, styledStats, ...telemetry]
+                .filter((part) => part.length > 0).join(\" \xc2\xb7 \") + \" \xc2\xb7\";
+            const beforeName = providerTag ? `${prefix} ${theme.fg(\"dim\", sanitizeStatusText(providerTag))}` : prefix;
+            const rows = wrapTextWithAnsi(beforeName, footerWidth);
+            const last = rows.pop();
+            const name = sanitizeStatusText(modelName);
+            const remaining = footerWidth - visibleWidth(last) - 1;
+            // The model can use the rest of the current row even when its whole name would fit on a new row.
+            const head = remaining > 0 && visibleWidth(name) > remaining ? sliceByColumn(name, 0, remaining, true) : \"\";
+            if (head) rows.push(`${last} ${theme.fg(\"dim\", head)}`);
+            const ending = [theme.fg(\"dim\", name.slice(head.length) + thinkingStatus), ...statuses].join(\" \xc2\xb7 \");
+            return rows.concat(wrapTextWithAnsi(head ? ending : `${last} ${ending}`, footerWidth));
+        }
+        const modelParts = [theme.fg(\"dim\", sanitizeStatusText(model) + thinkingStatus), ...statuses];
+""",
+    ),
+)
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -411,12 +627,48 @@ def patched_bytes(data: bytes) -> bytes:
     digest = sha256(data)
     if digest == PATCHED_SHA256:
         return data
+    if digest == RADIANCE_ROWS_SHA256:
+        for old, new in FLOWING_RADIANCE_REPLACEMENTS:
+            data = replace_once(data, old, new)
+        if sha256(data) != PATCHED_SHA256:
+            raise PatchError("flowing Radiance footer postimage hash differs from the pinned ABI")
+        return data
+    if digest == AUTO_INDICATOR_SHA256:
+        for old, new in RADIANCE_ROW_REPLACEMENTS:
+            data = replace_once(data, old, new)
+        if sha256(data) != RADIANCE_ROWS_SHA256:
+            raise PatchError("Radiance footer rows postimage hash differs from the pinned ABI")
+        return patched_bytes(data)
+    if digest == USAGE_AND_REASONING_SEPARATOR_SHA256:
+        for old, new in AUTO_INDICATOR_REPLACEMENTS:
+            data = replace_once(data, old, new)
+        if sha256(data) != AUTO_INDICATOR_SHA256:
+            raise PatchError("auto indicator footer postimage hash differs from the pinned ABI")
+        return patched_bytes(data)
+    if digest == COMPACTION_COUNT_SHA256:
+        for old, new in USAGE_AND_REASONING_SEPARATOR_REPLACEMENTS:
+            data = replace_once(data, old, new)
+        if sha256(data) != USAGE_AND_REASONING_SEPARATOR_SHA256:
+            raise PatchError("usage and reasoning separator footer postimage hash differs from the pinned ABI")
+        return patched_bytes(data)
+    if digest == USAGE_LABELS_SHA256:
+        for old, new in COMPACTION_COUNT_REPLACEMENTS:
+            data = replace_once(data, old, new)
+        if sha256(data) != COMPACTION_COUNT_SHA256:
+            raise PatchError("compaction count footer postimage hash differs from the pinned ABI")
+        return patched_bytes(data)
+    if digest == STYLED_SEPARATOR_SHA256:
+        for old, new in USAGE_LABEL_REPLACEMENTS:
+            data = replace_once(data, old, new)
+        if sha256(data) != USAGE_LABELS_SHA256:
+            raise PatchError("usage labels footer postimage hash differs from the pinned ABI")
+        return patched_bytes(data)
     if digest == TELEMETRY_SEPARATOR_SHA256:
         for old, new in SEPARATOR_STYLE_REPLACEMENTS:
             data = replace_once(data, old, new)
-        if sha256(data) != PATCHED_SHA256:
+        if sha256(data) != STYLED_SEPARATOR_SHA256:
             raise PatchError("styled separator footer postimage hash differs from the pinned ABI")
-        return data
+        return patched_bytes(data)
     if digest == SPACING_SHA256:
         for old, new in TELEMETRY_SEPARATOR_REPLACEMENTS:
             data = replace_once(data, old, new)
