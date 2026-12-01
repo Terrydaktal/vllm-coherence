@@ -394,6 +394,19 @@ export function isTrustedPlanTool(name, info) {
   } catch { return false; }
 }
 const planDigest = (state, maxChars) => createHash("sha256").update(taskPlanContext(state, { maxChars })).digest("hex");
+
+export function taskPlanStartMessage(ctx, maxChars = contextBudget(process.env.QWEN_PI_PLAN_CONTEXT_MAX_CHARS)) {
+  const state = taskPlanState(ctx);
+  const active = ctx.sessionManager.buildContextEntries?.() ?? [];
+  const prior = active.findLast((entry) => entry.type === "custom_message" && entry.customType === TASK_PLAN_CONTEXT ||
+    entry.type === "message" && entry.message?.role === "toolResult" && toolNamesMatch(entry.message.toolName, TOOL_NAME));
+  const details = prior?.type === "custom_message" ? prior.details : prior?.message?.details;
+  const digest = planDigest(state, maxChars);
+  if (details?.planDigest === digest || (!prior && !state.plan && state.mode === "execute")) return undefined;
+  return { customType: TASK_PLAN_CONTEXT, display: false, content: taskPlanContext(state, { maxChars }),
+    details: { version: TASK_PLAN_VERSION, sourceEntryIds: allSourceIds(state), planDigest: digest } };
+}
+
 export function planToolGate(state, event) {
   if (state.mode !== "plan") return undefined;
   if (READ_TOOLS.has(canonicalToolName(event.toolName))) return undefined;
@@ -475,15 +488,8 @@ export function installTaskPlan(pi, { maxContextChars = process.env.QWEN_PI_PLAN
     return { result: { output, exitCode: 1, cancelled: false, truncated: false } };
   });
   pi.on("before_agent_start", (_event, ctx) => {
-    const state = taskPlanState(ctx);
-    const active = ctx.sessionManager.buildContextEntries?.() ?? [];
-    const prior = active.findLast((entry) => entry.type === "custom_message" && entry.customType === TASK_PLAN_CONTEXT ||
-      entry.type === "message" && entry.message?.role === "toolResult" && toolNamesMatch(entry.message.toolName, TOOL_NAME));
-    const details = prior?.type === "custom_message" ? prior.details : prior?.message?.details;
-    const digest = planDigest(state, maxChars);
-    if (details?.planDigest === digest || (!prior && !state.plan && state.mode === "execute")) return undefined;
-    return { message: { customType: TASK_PLAN_CONTEXT, display: false, content: taskPlanContext(state, { maxChars }),
-      details: { version: TASK_PLAN_VERSION, sourceEntryIds: allSourceIds(state), planDigest: digest } } };
+    const message = taskPlanStartMessage(ctx, maxChars);
+    return message ? { message } : undefined;
   });
   pi.on("context", (event, ctx) => {
     const messages = filterTaskPlanMessages(event.messages, ctx);

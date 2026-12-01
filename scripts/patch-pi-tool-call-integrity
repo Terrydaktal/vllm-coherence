@@ -493,6 +493,62 @@ TOOL_ARGUMENT_PREVIEW_TIMING = FilePatch(
 TRANSPORT_PATCHES += (TOOL_ARGUMENT_PREVIEW, TOOL_ARGUMENT_PREVIEW_TIMING)
 PATCHES += (TOOL_ARGUMENT_PREVIEW, TOOL_ARGUMENT_PREVIEW_TIMING)
 
+# Export the existing provider serialization for the idle cache check without
+# constructing a client, executing hooks, or registering a request timeline.
+CACHE_REUSE_PROJECTION_PATCHES = (
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js",
+        preimage_sha256="fed144f5a72045aaec83e397e9e69a766b311b78aa7e2f5bd862ff566b2ecacd",
+        old=b"""export const streamSimple = (model, context, options) => {
+    getClientApiKey(model.provider, options?.apiKey, options?.headers);
+    const base = buildBaseOptions(model, context, options, options?.apiKey);
+    const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined;
+    const reasoningEffort = clampedReasoning === "off" ? undefined : clampedReasoning;
+    const toolChoice = options?.toolChoice;
+    return stream(model, context, {
+        ...base,
+        reasoningEffort,
+        toolChoice,
+        thinkingBudgets: options?.thinkingBudgets,
+    });
+};
+""",
+        new=b"""function simpleOpenAICompletionsOptions(model, context, options) {
+    const base = buildBaseOptions(model, context, options, options?.apiKey);
+    const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined;
+    const reasoningEffort = clampedReasoning === "off" ? undefined : clampedReasoning;
+    const toolChoice = options?.toolChoice;
+    return {
+        ...base,
+        reasoningEffort,
+        toolChoice,
+        thinkingBudgets: options?.thinkingBudgets,
+    };
+}
+export const streamSimple = (model, context, options) => {
+    getClientApiKey(model.provider, options?.apiKey, options?.headers);
+    return stream(model, context, simpleOpenAICompletionsOptions(model, context, options));
+};
+export const projectSimpleOpenAICompletions = (model, context, options) =>
+    buildParams(model, context, simpleOpenAICompletionsOptions(model, context, options));
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/openai-completions.lazy.js",
+        preimage_sha256="a3d37d272ed600ddae2a9b05884e1c11c65487c1d8aa30d0b19ba571ffc7ea76",
+        old=b'export const openAICompletionsApi = () => lazyApi(() => import("./openai-completions.js"));\n',
+        new=b"""export const openAICompletionsApi = () => lazyApi(() => import("./openai-completions.js"));
+export async function projectSimpleOpenAICompletions(model, context, options) {
+    const { projectSimpleOpenAICompletions: project } = await import("./openai-completions.js");
+    return project(model, context, options);
+}
+""",
+    ),
+)
+TRANSPORT_PATCHES += (CACHE_REUSE_PROJECTION_PATCHES[0],)
+PATCHES += CACHE_REUSE_PROJECTION_PATCHES
+
+
 # Preserve cancellation during Qwen request setup. An unrelated provider
 # failure can arrive while the signal is cancelled, so use the original
 # reason object (or its direct wrapper) rather than comparing error text.

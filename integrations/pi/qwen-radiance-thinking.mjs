@@ -18,14 +18,18 @@ export function purgeContextThinking(messages, ctx) {
   return filteredRequestContext(messages, ctx);
 }
 
-export function preserveFutureThinking(payload, ctx) {
-  assertContextReady(ctx);
+export function withFutureThinking(payload, ctx) {
   if (!applies(ctx) || !thinkingPurgePolicy(ctx).active) return payload;
   return { ...payload, chat_template_kwargs: {
     ...payload.chat_template_kwargs, preserve_thinking: true,
     // Qwen's alias takes precedence if it was explicitly configured.
     ...(Object.hasOwn(payload.chat_template_kwargs ?? {}, "preserve_reasoning") ? { preserve_reasoning: true } : {}),
   } };
+}
+
+export function preserveFutureThinking(payload, ctx) {
+  assertContextReady(ctx);
+  return withFutureThinking(payload, ctx);
 }
 
 export function installThinkingPurge(pi, { Text } = {}) {

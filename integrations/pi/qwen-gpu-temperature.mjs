@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { CacheResidencyTelemetry } from "./qwen-cache-residency.mjs";
+import { createCacheReuseStatus } from "./qwen-cache-preview-status.mjs";
 
 const STATUS_KEY = "qwen-gpu-temperature";
 const TARGET_PROVIDER = "qwen-r9700";
@@ -111,9 +112,13 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 	let activeContext;
 	let lastResidency;
 	let lastTemperatureRefreshAt;
+	const cacheReuse = createCacheReuseStatus(pi, () => queueMicrotask(() => {
+		if (activeContext) refreshResidency();
+	}));
 
 	function refreshResidency() {
-		const value = residency.readBreakdown(activeContext?.getContextUsage?.()?.tokens);
+		const value = residency.readBreakdown(activeContext?.getContextUsage?.()?.tokens, Date.now(),
+			revision => cacheReuse.read(activeContext, revision), activeUi?.theme);
 		if (activeUi && value !== lastResidency) {
 			activeUi.setStatus?.("qwen-cache-residency", value);
 			lastResidency = value;
@@ -178,6 +183,7 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 	}
 
 	function stop() {
+		cacheReuse.reset();
 		residency.stop();
 		if (lastResidency !== undefined) activeUi?.setStatus?.("qwen-cache-residency", undefined);
 		lastResidency = undefined;

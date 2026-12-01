@@ -27,7 +27,269 @@ class FilePatch:
     alternate_preimage_sha256: tuple[str, ...] = ()
 
 
+CACHE_REUSE_PREVIEW_STATE = b"""            getContextUsage: () => this.getContextUsage(),
+            getCacheReusePreviewState: (validate) => {
+                if (!this.isIdle || this.isCompacting || this.isBashRunning ||
+                    this._pendingBashMessages.length || this._pendingNextTurnMessages.length ||
+                    this.pendingMessageCount || this._retryAttempt) return undefined;
+                if (validate) {
+                    const settings = this.settingsManager.getCompactionSettings();
+                    const assistant = this._findLastAssistantMessage();
+                    const compaction = settings.enabled && assistant
+                        ? getLatestCompactionEntry(this.sessionManager.getBranch()) : undefined;
+                    if (settings.enabled && assistant &&
+                        (!compaction || assistant.timestamp > new Date(compaction.timestamp).getTime())) {
+                        const used = assistant.usage ? calculateContextTokens(assistant.usage) : 0;
+                        if (!used || ["error", "length"].includes(assistant.stopReason) ||
+                            shouldCompact(used, this.model?.contextWindow ?? 0, settings) ||
+                            isContextOverflow(assistant, this.model?.contextWindow ?? 0)) return undefined;
+                    }
+                }
+                return {
+                    messages: this.agent.state.messages,
+                    tools: this.agent.state.tools,
+                    systemPrompt: this._baseSystemPrompt,
+                    blockImages: this.settingsManager.getBlockImages(),
+                    convertToLlm: this.agent.convertToLlm,
+                };
+            },
+"""
+
+
 PATCHES = (
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/runner.js",
+        preimage_sha256="b39d59b8f86693b9aca15f13e14f367fce9a0ad8ed7ce9ad17950906f226951d",
+        old=b"""        this.getContextUsageFn = contextActions.getContextUsage;
+""",
+        new=b"""        this.getContextUsageFn = contextActions.getContextUsage;
+        this.getCacheReusePreviewStateFn = contextActions.getCacheReusePreviewState;
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/runner.js",
+        preimage_sha256="b39d59b8f86693b9aca15f13e14f367fce9a0ad8ed7ce9ad17950906f226951d",
+        old=b"""            getContextUsage: () => {
+                runner.assertActive();
+                return runner.getContextUsageFn();
+            },
+""",
+        new=b"""            getContextUsage: () => {
+                runner.assertActive();
+                return runner.getContextUsageFn();
+            },
+            getCacheReusePreviewState: (allowedHooks, validate) => {
+                runner.assertActive();
+                const hooks = {};
+                for (const event of ["input", "before_agent_start", "context", "before_provider_request"]) {
+                    hooks[event] = runner.extensions.flatMap(extension =>
+                        extension.handlers.get(event)?.length ? [extension.path] : []);
+                    const allowed = allowedHooks?.[event] ?? [];
+                    if (hooks[event].some(path => !allowed.includes(path))) return undefined;
+                }
+                const state = runner.getCacheReusePreviewStateFn?.(validate);
+                return state && { ...state, hooks };
+            },
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
+        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
+        old=b"""            getContextUsage: () => this.getContextUsage(),
+""",
+        new=CACHE_REUSE_PREVIEW_STATE.replace(
+            b"""                if (validate) {
+                    const settings = this.settingsManager.getCompactionSettings();
+                    const assistant = this._findLastAssistantMessage();
+                    const compaction = settings.enabled && assistant
+                        ? getLatestCompactionEntry(this.sessionManager.getBranch()) : undefined;
+                    if (settings.enabled && assistant &&
+                        (!compaction || assistant.timestamp > new Date(compaction.timestamp).getTime())) {
+                        const used = assistant.usage ? calculateContextTokens(assistant.usage) : 0;
+                        if (!used || ["error", "length"].includes(assistant.stopReason) ||
+                            shouldCompact(used, this.model?.contextWindow ?? 0, settings) ||
+                            isContextOverflow(assistant, this.model?.contextWindow ?? 0)) return undefined;
+                    }
+                }
+""",
+            b"""                if (validate && this._getAutoCompactionReason(this._findLastAssistantMessage())) return undefined;
+""",
+        ),
+        legacy=(CACHE_REUSE_PREVIEW_STATE,),
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
+        preimage_sha256="dec5883a233163881bb22afbbcdaecb30141efe3d2bcff62348335dc98d6cf8f",
+        old=b"""    async _checkCompaction(assistantMessage, skipAbortedCheck = true) {
+        const settings = this.settingsManager.getCompactionSettings();
+        if (!settings.enabled)
+            return false;
+        // Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
+        if (skipAbortedCheck && assistantMessage.stopReason === "aborted")
+            return false;
+        const contextWindow = this.model?.contextWindow ?? 0;
+        // Skip overflow check if the message came from a different model.
+        // This handles the case where user switched from a smaller-context model (e.g. opus)
+        // to a larger-context model (e.g. codex) - the overflow error from the old model
+        // shouldn't trigger compaction for the new model.
+        const sameModel = this.model && assistantMessage.provider === this.model.provider && assistantMessage.model === this.model.id;
+        // Skip compaction checks if this assistant message is older than the latest
+        // compaction boundary. This prevents a stale pre-compaction usage/error
+        // from retriggering compaction on the first prompt after compaction.
+        const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
+        const assistantIsFromBeforeCompaction = compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
+        if (assistantIsFromBeforeCompaction) {
+            return false;
+        }
+        // Case 1: Recoverable failure. Explicit/silent context overflow still uses context metadata.
+        // A length stop is recoverable when output ended below the model's original desired limit,
+        // independent of the configured context size or any context-clamped provider request limit.
+        // A successful response over the configured window should compact but must not retry: the
+        // assistant answer already completed and agent.continue() cannot continue from an assistant.
+        const recoverableLength = sameModel && isRecoverableLength(assistantMessage, this.model?.maxTokens ?? 0);
+        if (sameModel && (isContextOverflow(assistantMessage, contextWindow) || recoverableLength)) {
+            const willRetry = assistantMessage.stopReason !== "stop";
+            if (!willRetry) {
+                return await this._runAutoCompaction("overflow", false);
+            }
+            if (this._overflowRecoveryAttempted) {
+                this._emit({
+                    type: "compaction_end",
+                    reason: "overflow",
+                    result: undefined,
+                    aborted: false,
+                    willRetry: false,
+                    errorMessage: "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
+                });
+                return false;
+            }
+            this._overflowRecoveryAttempted = true;
+            // Remove the failed or truncated message from agent state. It remains in session history,
+            // but must not be included in the compact-and-retry context.
+            const messages = this.agent.state.messages;
+            if (messages.length > 0 && messages[messages.length - 1].role === "assistant") {
+                this.agent.state.messages = messages.slice(0, -1);
+            }
+            return await this._runAutoCompaction("overflow", willRetry);
+        }
+        // Case 2: Threshold - context is getting large
+        // For error messages or all-zero usage messages, estimate from the last valid response.
+        // This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
+        // responses can still compact and do not reset context accounting.
+        let contextTokens;
+        const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
+        if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
+            const messages = this.agent.state.messages;
+            const estimate = estimateContextTokens(messages);
+            if (estimate.lastUsageIndex === null)
+                return false; // No usage data at all
+            // Verify the usage source is post-compaction. Kept pre-compaction messages
+            // have stale usage reflecting the old (larger) context and would falsely
+            // trigger compaction right after one just finished.
+            const usageMsg = messages[estimate.lastUsageIndex];
+            if (compactionEntry &&
+                usageMsg.role === "assistant" &&
+                usageMsg.timestamp <= new Date(compactionEntry.timestamp).getTime()) {
+                return false;
+            }
+            contextTokens = estimate.tokens;
+        }
+        else {
+            contextTokens = directContextTokens;
+        }
+        if (shouldCompact(contextTokens, contextWindow, settings)) {
+            return await this._runAutoCompaction("threshold", false);
+        }
+        return false;
+    }
+""",
+        new=b"""    _getAutoCompactionReason(assistantMessage) {
+        const settings = this.settingsManager.getCompactionSettings();
+        if (!settings.enabled || !assistantMessage)
+            return undefined;
+        const contextWindow = this.model?.contextWindow ?? 0;
+        // Skip overflow check if the message came from a different model.
+        // This handles the case where user switched from a smaller-context model (e.g. opus)
+        // to a larger-context model (e.g. codex) - the overflow error from the old model
+        // shouldn't trigger compaction for the new model.
+        const sameModel = this.model && assistantMessage.provider === this.model.provider && assistantMessage.model === this.model.id;
+        // Skip compaction checks if this assistant message is older than the latest
+        // compaction boundary. This prevents a stale pre-compaction usage/error
+        // from retriggering compaction on the first prompt after compaction.
+        const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
+        const assistantIsFromBeforeCompaction = compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
+        if (assistantIsFromBeforeCompaction) {
+            return undefined;
+        }
+        // Case 1: Recoverable failure. Explicit/silent context overflow still uses context metadata.
+        // A length stop is recoverable when output ended below the model's original desired limit,
+        // independent of the configured context size or any context-clamped provider request limit.
+        // A successful response over the configured window should compact but must not retry: the
+        // assistant answer already completed and agent.continue() cannot continue from an assistant.
+        const recoverableLength = sameModel && isRecoverableLength(assistantMessage, this.model?.maxTokens ?? 0);
+        if (sameModel && (isContextOverflow(assistantMessage, contextWindow) || recoverableLength)) {
+            return "overflow";
+        }
+        // Case 2: Threshold - context is getting large
+        // For error messages or all-zero usage messages, estimate from the last valid response.
+        // This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
+        // responses can still compact and do not reset context accounting.
+        let contextTokens;
+        const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
+        if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
+            const messages = this.agent.state.messages;
+            const estimate = estimateContextTokens(messages);
+            if (estimate.lastUsageIndex === null)
+                return undefined; // No usage data at all
+            // Verify the usage source is post-compaction. Kept pre-compaction messages
+            // have stale usage reflecting the old (larger) context and would falsely
+            // trigger compaction right after one just finished.
+            const usageMsg = messages[estimate.lastUsageIndex];
+            if (compactionEntry &&
+                usageMsg.role === "assistant" &&
+                usageMsg.timestamp <= new Date(compactionEntry.timestamp).getTime()) {
+                return undefined;
+            }
+            contextTokens = estimate.tokens;
+        }
+        else {
+            contextTokens = directContextTokens;
+        }
+        return shouldCompact(contextTokens, contextWindow, settings) ? "threshold" : undefined;
+    }
+    async _checkCompaction(assistantMessage, skipAbortedCheck = true) {
+        if (skipAbortedCheck && assistantMessage.stopReason === "aborted")
+            return false;
+        const reason = this._getAutoCompactionReason(assistantMessage);
+        if (reason === "overflow") {
+            const willRetry = assistantMessage.stopReason !== "stop";
+            if (!willRetry) {
+                return await this._runAutoCompaction("overflow", false);
+            }
+            if (this._overflowRecoveryAttempted) {
+                this._emit({
+                    type: "compaction_end",
+                    reason: "overflow",
+                    result: undefined,
+                    aborted: false,
+                    willRetry: false,
+                    errorMessage: "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
+                });
+                return false;
+            }
+            this._overflowRecoveryAttempted = true;
+            // Remove the failed or truncated message from agent state. It remains in session history,
+            // but must not be included in the compact-and-retry context.
+            const messages = this.agent.state.messages;
+            if (messages.length > 0 && messages[messages.length - 1].role === "assistant") {
+                this.agent.state.messages = messages.slice(0, -1);
+            }
+            return await this._runAutoCompaction("overflow", willRetry);
+        }
+        return reason === "threshold" ? await this._runAutoCompaction(reason, false) : false;
+    }
+""",
+    ),
     FilePatch(
         relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js",
         preimage_sha256="bb34e517ffed0abf8fb7782d220d6fe10d3d4dcf4d23aa42cb127c63efffa903",

@@ -316,6 +316,7 @@ export function parseSchedulerSample(text, now = Date.now()) {
 				"max_cached_chats", "requests",
 				...(Object.hasOwn(scheduler ?? {}, "tool_grace") ? ["tool_grace"] : []),
 				...(Object.hasOwn(scheduler ?? {}, "priority_hold") ? ["priority_hold"] : []),
+				...(Object.hasOwn(scheduler ?? {}, "cache_preview_instance") ? ["cache_preview_instance", "cache_preview_admissions"] : []),
 		]) ||
 		!Number.isSafeInteger(scheduler?.pid) ||
 		scheduler.pid <= 0 ||
@@ -326,6 +327,9 @@ export function parseSchedulerSample(text, now = Date.now()) {
 		(quantum !== 0 && quantum < 0.1) ||
 		quantum > 120 ||
 		!validCount(scheduler.switches) ||
+		(Object.hasOwn(scheduler, "cache_preview_instance") &&
+			(!/^[0-9a-f]{32}$/.test(scheduler.cache_preview_instance ?? "") ||
+			 !validCount(scheduler.cache_preview_admissions))) ||
 		!validCount(scheduler.cached_chats) ||
 		!validCount(scheduler.max_cached_chats) ||
 		!Array.isArray(requests) ||

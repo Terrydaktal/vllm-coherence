@@ -201,13 +201,25 @@ uses the existing stream updates without a tokenizer request or backend work.
 | --- | --- |
 | `VRAM` | Estimated tokens currently reusable from this chat's GPU cache. |
 | `RAM` | Additional cached tokens available from system RAM. |
-| `Disk` | Tokens covered by the current verified disk snapshot. This is durable backup coverage and may overlap GPU/RAM, rather than only the tokens that must be read from disk next. |
-| `Cold` | Estimated tokens not covered by reusable GPU/RAM/disk state that need model computation. |
+| `Disk` | Tokens covered by the current verified disk snapshot. This backup coverage can overlap GPU/RAM. A full cache miss shows zero reusable disk tokens. |
+| `Cold` | Tokens needing prefill according to the idle reuse check or estimated from live request telemetry. |
 
 Consequently, **do not add all four counters together**. A memory-only tail can
 make GPU coverage exceed Disk coverage. Compaction changes the generation being
 reported; saved coverage for the previous generation is not credited to the new
 checkpoint. Unknown or stale measurements appear as unavailable, not zero.
+
+While idle, Pi checks the existing context once per cache and context revision.
+The check uses a short fixed suffix. A complete miss shows `Disk 0 · Cold` with
+a red token count. A partial cold count over 10,000 uses yellow. The disk
+inventory still reports the saved checkpoint. Pi shows `Reuse unchecked` when
+the backend or context cannot be verified. The backend first checks the typed
+prompt on submission.
+
+The preview uses CPU tokenization and the same prefix matcher as admission.
+It reads cache metadata without loading cache blocks and runs independently of
+Enter. It requires the cache-preview runtime and the patched Pi SDK. Older
+telemetry still supplies physical residency and disk backup counts.
 
 The two temperatures are **junction, then edge**, followed by fan percentage and
 `used / total GiB`. Temperatures turn yellow at 100°C, orange at 105°C,

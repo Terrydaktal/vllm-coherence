@@ -9,6 +9,20 @@ const MAX_STATE_BYTES = 8192;
 const MAX_STATE_AGE_MS = 3000;
 const OFFLINE = "Backend offline. Check /backend status or use /backend start, then retry. Your saved chat remains available.";
 const statePath = () => process.env.QWEN_RADIANCE_CONNECTION_STATE;
+let cachePreviewConnection;
+let cachePreviewConnectionRevision = 0;
+
+export function radianceCachePreviewConnectionRevision() {
+  return cachePreviewConnection?.state === "ready" ? String(cachePreviewConnectionRevision) : undefined;
+}
+
+function observeCachePreviewConnection(record) {
+  if (record?.state !== cachePreviewConnection?.state ||
+      (record && cachePreviewConnection && !sameSupervisor(record, cachePreviewConnection))) {
+    cachePreviewConnectionRevision++;
+  }
+  cachePreviewConnection = record;
+}
 const unavailable = (reason, detail, retryable = false) => Object.assign(
   new Error(`Backend connection unavailable: ${detail}. Check /backend status, then retry. Your saved chat remains available.`),
   { code: "QWEN_BACKEND_CONNECTION_UNAVAILABLE", reason, retryable },
@@ -194,7 +208,12 @@ export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
     if (value !== lastStatus) ctx.ui?.setStatus?.(CONNECTION_STATUS_KEY, value);
     lastStatus = value;
   };
-  const stop = () => { revision++; if (timer !== undefined) clearIntervalFn(timer); timer = undefined; };
+  const stop = () => {
+    revision++;
+    observeCachePreviewConnection(undefined);
+    if (timer !== undefined) clearIntervalFn(timer);
+    timer = undefined;
+  };
   const start = (_event, ctx) => {
     stop();
     const active = revision;
@@ -207,6 +226,7 @@ export function installRadianceConnection(pi, { streamSimpleOpenAICompletions,
         let record;
         try { record = await read(); } catch { /* Unknown status is not evidence of a stopped backend. */ }
         if (active !== revision) return;
+        if (record || lastReadyAt === undefined || now() - lastReadyAt >= 1500) observeCachePreviewConnection(record);
         if (record?.state === "ready") { lastReadyAt = now(); show(ctx, undefined); }
         else if (record?.state === "offline" && record.failure_kind === "backend_stopped") show(ctx, "Backend offline");
         else if (lastReadyAt !== undefined && now() - lastReadyAt < 1500) { /* Ignore one short observation gap. */ }

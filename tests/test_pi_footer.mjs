@@ -229,6 +229,20 @@ test("installed footer preserves minimal Cold padding and safely wraps compact s
       assert.equal(foregroundAt(line, plain.indexOf(part), stripTerminalSequences), dim, part);
     }
   }
+
+  for (const [color, checked, cold] of [
+    ["error", { state: "cold", totalTokens: 42_100, matchedTokens: 0 }, "42,000"],
+    ["warning", { state: "matched", totalTokens: 42_100, matchedTokens: 29_999, diskRestorePending: true }, "12,001"],
+  ]) {
+    statuses.set("qwen-cache-residency", formatCacheBreakdown({ gpu: 0, ram: 0, diskSaved: 41_000 },
+      checked, 42_000, theme));
+    const [line] = footer.render(1000);
+    assert.ok(line.includes(`Cold ${theme.fg(color, cold)}`), `only the Cold count receives ${color}`);
+    const wrapped = footer.render(76);
+    assert.ok(wrapped.every(row => visibleWidth(row) <= 76), "the colored count fits after wrapping");
+    assert.equal(wrapped.map(stripTerminalSequences).join("").replace(/ /g, ""),
+      stripTerminalSequences(line).replace(/ /g, ""));
+  }
 });
 
 test("installed footer follows live checkpoint input and output without changing transcript usage", {

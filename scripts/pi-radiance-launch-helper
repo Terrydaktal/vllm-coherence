@@ -497,6 +497,25 @@ done
 model_context_window=$(jq -er '.serving.max_model_len | select(type == "number" and floor == . and . > 0)' "$abi_source") ||
 	die 'invalid context window in pinned snapshot manifest'
 readonly model_context_window
+# A development candidate may update local source while the authenticated
+# deployed release remains active. Candidate hashes never replace remote pins.
+candidate_modules='{}'
+candidate_source="${abi_source%/*}/cache-preview-release.json"
+if ((reuse_existing == 0)) && [[ -f $candidate_source && ! -L $candidate_source ]]; then
+	candidate_modules=$(jq -ce --arg parent "$SNAPSHOT_ABI" '
+	  if .parent_runtime_abi != $parent then {} else .files
+	  | if type == "object" and all(to_entries[];
+	    (.key | test("^[a-zA-Z0-9_]+[.]py$"))
+	    and (.value | type == "string" and test("^[a-f0-9]{64}$")))
+	    then . else error("invalid candidate module inventory") end end
+	' "$candidate_source") || die 'invalid runtime release candidate'
+fi
+matches_runtime_source() {
+	local module=$1 path=$2 expected=$3 observed
+	observed=$(sha256sum -- "$path" | awk '{print $1}') || return 1
+	[[ $observed == "$expected" ]] ||
+		jq -e --arg module "$module" --arg digest "$observed" '.[$module] == $digest' <<<"$candidate_modules" >/dev/null
+}
 # Reuse runs only the already-deployed backend, not these development sources.
 # Its complete remote file manifest and live container are still authenticated
 # below. Starting a backend also requires matching local release sources.
@@ -519,7 +538,7 @@ while IFS=$'\t' read -r module expected; do
 		path="$project_root/src/qwen_r9700_lab/$module"
 		if [[ ! -e $path && ! -L $path ]]; then path="${launcher_source%/*}/$module"; fi
 		[[ -f $path && ! -L $path ]] || die "missing chat storage module: $module"
-		[[ $(sha256sum -- "$path" | awk '{print $1}') == "$expected" ]] || die "chat storage module hash mismatch: $module"
+		matches_runtime_source "$module" "$path" "$expected" || die "chat storage module hash mismatch: $module"
 	fi
 	chat_storage_preflight+=("$REMOTE_ROOT/radiance-vllm-mxfp4/$module" "$expected")
 done <<<"$module_inventory"
@@ -527,8 +546,9 @@ declare -a release_preflight=()
 while IFS=$'\t' read -r module expected; do
 	path="${launcher_source%/*}/$module"
 	if ((reuse_existing == 0)); then
-		[[ -f $path && ! -L $path && $(sha256sum "$path" | awk '{print $1}') == "$expected" ]] ||
+		if [[ ! -f $path || -L $path ]] || ! matches_runtime_source "$module" "$path" "$expected"; then
 			die "release integration hash mismatch: $module"
+		fi
 	fi
 	release_preflight+=("$REMOTE_ROOT/radiance-vllm-mxfp4/$module" "$expected")
 done < <(jq -r '.runtime.release_files | to_entries[] | [.key, .value] | @tsv' "$abi_source")

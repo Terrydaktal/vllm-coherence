@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CacheResidencyTelemetry, cacheBreakdown, formatCacheBreakdown, parseResidencySample } from "../integrations/pi/qwen-cache-residency.mjs";
+import { CacheResidencyTelemetry, cacheBreakdown, cacheReuseRevision, formatCacheBreakdown, parseResidencySample } from "../integrations/pi/qwen-cache-residency.mjs";
 
 const abi = "a".repeat(64), chat = { id: "b".repeat(64), generation: "c".repeat(64) };
 const sample = (row = {}) => ({
@@ -11,6 +11,51 @@ const sample = (row = {}) => ({
   live: true, complete: true,
   chats: [{ chat_id: chat.id, generation: chat.generation,
     gpu_tokens: 30_000, ram_tokens: 40_000, disk_tokens: 50_000, input_tokens: 60_000, disk_saved_tokens: 40_000, ...row }],
+});
+
+test("only a fresh idle revision for this generation can verify reuse", () => {
+  const specific = "d".repeat(64), absent = "e".repeat(64);
+  const raw = { ...sample({ reuse_revision: specific }), schema: "urn:qwen-r9700:cache-residency:v3",
+    reuse_revision: absent };
+  const current = parseResidencySample(JSON.stringify(raw), abi);
+  assert.equal(cacheReuseRevision(current, chat), specific);
+  assert.equal(cacheReuseRevision(current, { ...chat, generation: "f".repeat(64) }), absent);
+  assert.equal(cacheReuseRevision({ ...current, live: false }, chat), undefined);
+  assert.equal(cacheReuseRevision(sample(), chat), undefined);
+  assert.throws(() => parseResidencySample(JSON.stringify({ ...raw, reuse_revision: "private text" }), abi));
+  assert.throws(() => parseResidencySample(JSON.stringify(raw), abi, raw.observed_at_ms + 6000));
+});
+
+test("idle footer distinguishes stored disk coverage from checked prompt reuse", () => {
+  const coverage = { gpu: 0, ram: 0, diskSaved: 37_464, cold: 0 };
+  assert.match(formatCacheBreakdown(coverage, { state: "unchecked" }), /Disk 37,464 · Reuse unchecked$/);
+  assert.match(formatCacheBreakdown(coverage, { state: "checking" }), /Disk 37,464 · Checking reuse$/);
+  const miss = { state: "cold", totalTokens: 37_500, matchedTokens: 0 };
+  assert.equal(formatCacheBreakdown(coverage, miss, 37_464),
+    "VRAM 0 · RAM 0 · Disk 0 · Cold 37,464");
+  assert.match(formatCacheBreakdown(coverage, miss), /Disk 0 · Cold 37,500$/);
+  assert.match(formatCacheBreakdown(coverage, miss, 40_000), /Disk 0 · Cold 37,500$/);
+  assert.match(formatCacheBreakdown(coverage, { state: "matched", totalTokens: 37_500,
+    matchedTokens: 37_464, diskRestorePending: true }, 37_464), /Cold\s+0 · disk restore pending$/);
+  assert.match(formatCacheBreakdown(coverage), /Cold\s+0$/);
+});
+
+test("Cold colors prioritize a full miss and color partial misses only above 10,000", () => {
+  const theme = { fg: (color, text) => `[${color}]${text}[/${color}]` };
+  const coverage = { gpu: 0, ram: 0, disk: 0, diskSaved: 58_000 };
+  const format = (preview, contextTokens, breakdown = coverage) =>
+    formatCacheBreakdown(breakdown, preview, contextTokens, theme);
+  const miss = { state: "cold", totalTokens: 30_010, matchedTokens: 0 };
+  const partial = { state: "matched", totalTokens: 30_010, matchedTokens: 20_000 };
+  assert.match(format(miss, 30_000), /Disk 0 · Cold \[error\]30,000\[\/error\]$/);
+  assert.match(format(miss, 8), /Cold\s+\[error\]8\[\/error\]$/);
+  assert.match(format(partial, 30_000), /Cold 10,000$/);
+  assert.match(format(partial, 30_001), /Cold \[warning\]10,001\[\/warning\]$/);
+  assert.match(format(undefined, 30_000, { ...coverage, cold: 30_000 }),
+    /Disk 0 · Cold \[error\]30,000\[\/error\]$/);
+  assert.match(format(undefined, 30_001, { ...coverage, gpu: 20_000, cold: 10_001 }),
+    /Cold \[warning\]10,001\[\/warning\]$/);
+  assert.match(format(undefined, undefined, { ...coverage, cold: null }), /Cold\s+\?$/);
 });
 
 test("cache tiers count each token once, in order of fastest available restore", () => {
@@ -39,6 +84,12 @@ test("a resumed prompt being rebuilt reports remaining prefill as cold, includin
     assert.equal(breakdown.cold, 222_496);
     assert.match(formatCacheBreakdown(breakdown), /Disk 40,000 · Cold 222,496/);
   }
+
+  const rebuilt = sample({ gpu_tokens: 0, ram_tokens: 0, disk_tokens: 0,
+    disk_saved_tokens: 238_880, input_tokens: 238_880 });
+  const breakdown = cacheBreakdown(rebuilt, chat, 238_880);
+  assert.equal(breakdown.diskSaved, 238_880);
+  assert.equal(formatCacheBreakdown(breakdown), "VRAM 0 · RAM 0 · Disk 0 · Cold 238,880");
 });
 
 test("compaction and other windows cannot borrow coverage from a different identity", () => {

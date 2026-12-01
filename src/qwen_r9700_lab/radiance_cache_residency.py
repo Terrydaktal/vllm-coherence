@@ -7,6 +7,7 @@ monitor connection. It must not import project or model-runtime packages.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -78,7 +79,8 @@ class StatusChanges:
                 return
 
 
-SCHEMA = "urn:qwen-r9700:cache-residency:v2"
+SCHEMA = "urn:qwen-r9700:cache-residency:v3"
+BACKUP_SCHEMA = "urn:qwen-r9700:cache-residency:v2"
 LEGACY_SCHEMA = "urn:qwen-r9700:cache-residency:v1"
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 OBJECT = re.compile(r"g[0-9]+-[0-9a-f]+\.qkv\Z")
@@ -461,18 +463,23 @@ def observe_idle_scheduler(scheduler, tail, now=None):
     return scheduler
 
 
-def legacy_sample(sample):
-    """Keep already running Pi clients compatible with the shared probe."""
+def legacy_sample(sample, version=LEGACY_SCHEMA):
+    """Keep older readers compatible without changing their residency counts."""
     if sample is None:
         return None
     return {
-        **sample,
-        "schema": LEGACY_SCHEMA,
+        **{key: value for key, value in sample.items() if key != "reuse_revision"},
+        "schema": version,
         "chats": [
-            {key: value for key, value in row.items() if key != "disk_saved_tokens"}
+            {key: value for key, value in row.items()
+             if key != "reuse_revision" and (key != "disk_saved_tokens" or version == BACKUP_SCHEMA)}
             for row in sample["chats"]
         ],
     }
+
+
+def reuse_revision(*parts):
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
 class ResidencyProbe:
@@ -483,6 +490,7 @@ class ResidencyProbe:
         self.progress = {}
         self.pid = None
         self.switches = None
+        self.instance = None
 
     def disk_heads(self):
         """Validate publication fingerprints with stat, without reading KV payloads."""
@@ -565,9 +573,11 @@ class ResidencyProbe:
         contexts = completed_context_tokens(completion_status, pid)
         tail_live = isinstance(tail, dict) and tail.get("pid") == pid and fresh(tail, now, 15)
         live = count(pid) and pid > 0 and (fresh(scheduler, now, 5) or tail_live)
-        if pid != self.pid or not live:
+        instance = scheduler.get("cache_preview_instance") if live else None
+        if pid != self.pid or instance != self.instance or not live:
             self.progress.clear()
             self.pid = pid
+            self.instance = instance
             self.switches = None
         residency = (
             worker.get("residency", {})
@@ -623,6 +633,15 @@ class ResidencyProbe:
             if isinstance(request_rows, list)
             else {}
         )
+        # Unknown while scheduler and cache-bank telemetry disagree or any
+        # request could be updating prefix eligibility. The backend rechecks
+        # this when handling the preview, with the authoritative live state.
+        idle_revision = (
+            (self.abi, instance, pid, worker["switches"], scheduler["cache_preview_admissions"])
+            if coherent and request_rows == [] and isinstance(instance, str)
+            and re.fullmatch(r"[0-9a-f]{32}", instance) and count(scheduler.get("cache_preview_admissions"))
+            else None
+        )
         executing = {
             key
             for key, row in requests.items()
@@ -672,6 +691,7 @@ class ResidencyProbe:
                 # Any remaining prompt tokens therefore require prefill. An old
                 # snapshot for this generation need not match the resumed prompt.
                 disk_tokens = min(disk_tokens or 0, row["computed_tokens"])
+            manifest = self.manifests.get(key[0]) if key in disk else None
             rows.append(
                 {
                     "chat_id": key[0],
@@ -685,6 +705,11 @@ class ResidencyProbe:
                     # including output that need not have been processed into KV.
                     # A new request supplies its own prompt count immediately.
                     "input_tokens": row["input_tokens"] if row else contexts.get(key),
+                    "reuse_revision": (
+                        reuse_revision(idle_revision, key, manifest[0] if manifest else None,
+                                       gpu, ram, disk_saved_tokens, tails.get(key), contexts.get(key))
+                        if idle_revision and disk_saved_tokens is not None else None
+                    ),
                 }
             )
         return {
@@ -693,6 +718,7 @@ class ResidencyProbe:
             "abi": self.abi,
             "live": bool(coherent),
             "complete": complete,
+            "reuse_revision": reuse_revision(idle_revision) if idle_revision and complete else None,
             "chats": rows,
         }
 
@@ -702,6 +728,7 @@ def main():
     options = argparse.ArgumentParser(description=__doc__)
     options.add_argument("--once", action="store_true")
     options.add_argument("--detailed-phases", action="store_true")
+    options.add_argument("--reuse-preview", action="store_true")
     options.add_argument("--container", default=BACKEND_CONTAINER)
     options = options.parse_args(sys.argv[4:])
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", options.container):
@@ -749,9 +776,18 @@ def main():
             probe.sample(scheduler, worker, tail, disk_inventory=disk_inventory,
                          completion_status=completion_status) if probe else None
         )
-        values = (scheduler, public_worker_status(worker), legacy_sample(coverage), coverage, phases)
+        # Only the residency schema needs the boot-specific cache revision.
+        # Older scheduler readers still expect their existing exact fields.
+        if isinstance(scheduler, dict):
+            scheduler = {key: value for key, value in scheduler.items() if not key.startswith("cache_preview_")}
+        values = (scheduler, public_worker_status(worker), legacy_sample(coverage),
+                  legacy_sample(coverage, BACKUP_SCHEMA), phases)
         if options.detailed_phases:
             values += (detailed,)
+        if options.reuse_preview:
+            if not options.detailed_phases:
+                values += (None,)
+            values += (coverage,)
         print(
             "\t".join(
                 json.dumps(value, separators=(",", ":"))

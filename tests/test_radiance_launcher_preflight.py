@@ -170,6 +170,42 @@ def run_local_preflight(variables, reuse):
     )
 
 
+def test_staged_preview_sources_keep_the_deployed_remote_pins(tmp_path):
+    files, abi, variables = preflight_fixture(tmp_path)
+    old = run_local_preflight(variables, False)
+    assert old.returncode == 0
+    module = files["radiance_cache.py"]
+    module.write_text("# candidate cache-preview implementation\n")
+    assert run_local_preflight(variables, False).returncode != 0
+    (abi.parent / "cache-preview-release.json").write_text(json.dumps({
+        "parent_runtime_abi": variables["SNAPSHOT_ABI"],
+        "files": {module.name: digest(module)},
+    }))
+    candidate = run_local_preflight(variables, False)
+    assert candidate.returncode == 0, candidate.stderr
+    assert candidate.stdout == old.stdout
+    module.write_text("# unexpected source change\n")
+    assert run_local_preflight(variables, False).returncode != 0
+
+
+def test_staged_preview_sources_keep_the_deployed_remote_pins(tmp_path):
+    files, abi, variables = preflight_fixture(tmp_path)
+    old = run_local_preflight(variables, False)
+    assert old.returncode == 0
+    module = files["radiance_cache.py"]
+    module.write_text("# candidate cache-preview implementation\n")
+    assert run_local_preflight(variables, False).returncode != 0
+    (abi.parent / "cache-preview-release.json").write_text(json.dumps({
+        "parent_runtime_abi": variables["SNAPSHOT_ABI"],
+        "files": {module.name: digest(module)},
+    }))
+    candidate = run_local_preflight(variables, False)
+    assert candidate.returncode == 0, candidate.stderr
+    assert candidate.stdout == old.stdout
+    module.write_text("# unexpected source change\n")
+    assert run_local_preflight(variables, False).returncode != 0
+
+
 @pytest.mark.parametrize(
     "changed",
     [

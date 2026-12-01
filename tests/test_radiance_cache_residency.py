@@ -151,9 +151,9 @@ def test_malformed_purge_marker_remains_an_unknown_head(tmp_path, field, value):
     assert probe.disk_heads() == ({(CHAT, GEN): None}, True)
 
 
-@pytest.mark.parametrize("detailed", [False, True])
+@pytest.mark.parametrize(("detailed", "preview"), [(False, False), (True, False), (True, True)])
 def test_shared_feed_refreshes_memory_every_half_second_and_verifies_disk_once_a_second(
-    tmp_path, monkeypatch, capsys, detailed
+    tmp_path, monkeypatch, capsys, detailed, preview
 ):
     probe, scheduler, worker, tail, _ = fixture(tmp_path)
     request = {
@@ -209,12 +209,20 @@ def test_shared_feed_refreshes_memory_every_half_second_and_verifies_disk_once_a
     argv = ["probe", "0.5", str(tmp_path), ABI]
     if detailed:
         argv.append("--detailed-phases")
+    if preview:
+        argv.append("--reuse-preview")
     monkeypatch.setattr(residency_module.sys, "argv", argv)
     with pytest.raises(FinishedError):
         residency_module.main()
     lines = capsys.readouterr().out.splitlines()
-    assert all(len(line.split("\t")) == (6 if detailed else 5) for line in lines)
+    assert all(len(line.split("\t")) == (7 if preview else 6 if detailed else 5) for line in lines)
     samples = [json.loads(line.split("\t")[3]) for line in lines]
+    assert all(value["schema"] == "urn:qwen-r9700:cache-residency:v2" and "reuse_revision" not in value
+               for value in samples)
+    if preview:
+        revisions = [json.loads(line.split("\t")[6]) for line in lines]
+        assert all(value["schema"] == "urn:qwen-r9700:cache-residency:v3" and "reuse_revision" in value
+                   for value in revisions)
     assert [value["observed_at_ms"] for value in samples] == [100000, 100500, 101000]
     assert [value["chats"][0]["gpu_tokens"] for value in samples] == [47000, 48000, 49000]
     assert [value["chats"][0]["disk_saved_tokens"] for value in samples] == [40000, 40000, 45000]
@@ -234,6 +242,7 @@ def test_gpu_ram_disk_and_live_progress_are_generation_scoped(tmp_path):
         "disk_tokens": 47_000,
         "disk_saved_tokens": 40_000,
         "input_tokens": None,
+        "reuse_revision": None,
     }
     assert "private fixture" not in json.dumps(first)
     scheduler["requests"] = [
@@ -491,7 +500,7 @@ def test_legacy_monitor_sample_cannot_mistake_the_ram_tail_for_durable_coverage(
     probe, scheduler, worker, tail, _ = fixture(tmp_path)
     modern = probe.sample(scheduler, worker, tail, now=100)
     legacy = legacy_sample(modern)
-    assert modern["schema"] == "urn:qwen-r9700:cache-residency:v2"
+    assert modern["schema"] == "urn:qwen-r9700:cache-residency:v3"
     assert legacy["schema"] == "urn:qwen-r9700:cache-residency:v1"
     assert legacy["chats"][0]["disk_tokens"] == 47_000
     assert "disk_saved_tokens" not in legacy["chats"][0]
@@ -770,3 +779,37 @@ def test_round_acceptance_reads_bounded_rotated_predecessor(tmp_path):
     feed = RoundAcceptance(path)
     feed.read()
     assert feed.rolling_rate((CHAT, GEN), 123, 1000) == pytest.approx(2 / 7)
+
+
+def test_idle_reuse_revision_tracks_publication_and_backend_identity(tmp_path):
+    probe, scheduler, worker, tail, block = fixture(tmp_path)
+    scheduler.update(cache_preview_instance="1" * 32, cache_preview_admissions=12)
+    first = probe.sample(scheduler, worker, tail, now=100)
+    prior = first["chats"][0]["reuse_revision"]
+    assert prior and first["reuse_revision"]
+    heartbeat = probe.sample(scheduler, worker, tail, now=100.5)
+    assert heartbeat["chats"][0]["reuse_revision"] == prior
+    assert heartbeat["reuse_revision"] == first["reuse_revision"]
+
+    # A same-count replacement must still invalidate the previous proof.
+    manifest = block.parent.parent.parent / "chat.json"
+    replacement = manifest.with_suffix(".new")
+    replacement.write_bytes(manifest.read_bytes())
+    replacement.replace(manifest)
+    next_sample = probe.sample(scheduler, worker, tail, now=101)
+    assert next_sample["chats"][0]["disk_saved_tokens"] == first["chats"][0]["disk_saved_tokens"]
+    assert next_sample["chats"][0]["reuse_revision"] != prior
+
+    # Short requests can complete between observations and keep the same counts.
+    scheduler["cache_preview_admissions"] += 1
+    next_admission = probe.sample(scheduler, worker, tail, now=101)
+    assert next_admission["reuse_revision"] != next_sample["reuse_revision"]
+    scheduler["cache_preview_instance"] = "2" * 32
+    restart = probe.sample(scheduler, worker, tail, now=101)
+    assert restart["reuse_revision"] != next_admission["reuse_revision"]
+    scheduler["requests"] = [{"chat_id": CHAT, "generation": GEN, "state": "queued",
+                              "computed_tokens": 0, "input_tokens": 48_000}]
+    busy = probe.sample(scheduler, worker, tail, now=101)
+    assert busy["reuse_revision"] is None
+    assert busy["chats"][0]["reuse_revision"] is None
+    assert "reuse_revision" not in legacy_sample(first)
