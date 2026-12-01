@@ -10,6 +10,16 @@ import install, {
 } from "../integrations/pi/qwen-gpu-temperature.mjs";
 
 const schema = "urn:qwen-r9700:gpu-temperature:v2";
+const foreground = {
+	dim: "\x1b[38;5;241m",
+	warning: "\x1b[38;5;226m",
+	error: "\x1b[38;5;167m",
+};
+const orange = "\x1b[38;5;208m";
+const theme = { getFgAnsi(color) {
+	assert.ok(Object.hasOwn(foreground, color), `unknown theme color ${color}`);
+	return foreground[color];
+} };
 
 test("temperature samples are validated and formatted with both AMD sensors", () => {
 	const now = Date.now();
@@ -61,6 +71,33 @@ test("temperature, fan and VRAM values stay compact without reserved blank colum
 	assert.doesNotMatch(status, /\u00a0| {2}/);
 	assert.equal(formatTemperatureStatus({ ...sample, fan_percent: 9,
 		vram_used_bytes: Math.round(9.9 * 1024 ** 3) }), "91°C · 41°C · 9% · 9.9 / 31.9 GiB");
+});
+
+test("each temperature uses its measured threshold and restores the dim foreground", () => {
+	const sample = { junction_millicelsius: 90_000, edge_millicelsius: 90_000,
+		fan_percent: 89, vram_used_bytes: 28.5 * 1024 ** 3, vram_total_bytes: 32 * 1024 ** 3 };
+	const otherReadings = " · 89% · 28.5 / 32.0 GiB";
+	for (const [value, text, color] of [
+		[99_999, "100.0°C", ""],
+		[100_000, "100°C", foreground.warning],
+		[100_001, "100.0°C", foreground.warning],
+		[104_999, "105.0°C", foreground.warning],
+		[105_000, "105°C", orange],
+		[105_001, "105.0°C", orange],
+		[109_999, "110.0°C", orange],
+		[110_000, "110°C", foreground.error],
+		[110_001, "110.0°C", foreground.error],
+	]) {
+		const reading = color ? `${color}${text}${foreground.dim}` : text;
+		assert.equal(formatTemperatureStatus({ ...sample, junction_millicelsius: value }, theme),
+			`${reading} · 90°C${otherReadings}`, `junction at ${value} m°C`);
+		assert.equal(formatTemperatureStatus({ ...sample, edge_millicelsius: value }, theme),
+			`90°C · ${reading}${otherReadings}`, `edge at ${value} m°C`);
+	}
+	assert.equal(formatTemperatureStatus({ ...sample, junction_millicelsius: 110_000, edge_millicelsius: 106_000 }),
+		`110°C · 106°C${otherReadings}`);
+	assert.equal(formatTemperatureStatus({ ...sample, junction_millicelsius: 100_000, edge_millicelsius: 105_000 }, theme),
+		`${foreground.warning}100°C${foreground.dim} · ${orange}105°C${foreground.dim}${otherReadings}`);
 });
 
 test("extension uses one tmpfs client heartbeat and clears it on shutdown", (t) => {
@@ -123,7 +160,7 @@ test("extension uses one tmpfs client heartbeat and clears it on shutdown", (t) 
 		mode: "tui",
 		model: { provider: "qwen-r9700" },
 		getContextUsage: () => ({ tokens: 66_160 }),
-		ui: { setStatus(key, value) { statuses.push([key, value]); } },
+		ui: { theme, setStatus(key, value) { statuses.push([key, value]); } },
 	};
 	handlers.get("session_start")({}, ctx);
 	assert.equal(statuses.at(-1)[1], "40°C · 35°C · 31% · 28.5 / 32.0 GiB");
@@ -132,8 +169,8 @@ test("extension uses one tmpfs client heartbeat and clears it on shutdown", (t) 
 	assert.ok(statuses.some(([key, value]) => key === "qwen-cache-residency" && value === coverage));
 	coverage = "VRAM 0 · RAM 66,000 · Disk 0 · Cold 160";
 	writeFileSync(join(state, "sample.json"), JSON.stringify({
-		schema: "urn:qwen-r9700:gpu-temperature:v3", observed_at_ms: now, edge_millicelsius: 36_000,
-		junction_millicelsius: 41_000, fan_percent: 32,
+		schema: "urn:qwen-r9700:gpu-temperature:v3", observed_at_ms: now, edge_millicelsius: 101_000,
+		junction_millicelsius: 106_000, fan_percent: 32,
 		vram_used_bytes: 29 * 1024 ** 3, vram_total_bytes: 32 * 1024 ** 3,
 	}));
 	now += 500;
@@ -142,7 +179,8 @@ test("extension uses one tmpfs client heartbeat and clears it on shutdown", (t) 
 	assert.equal(statuses.filter(([key]) => key === "qwen-gpu-temperature").at(-1)[1], "40°C · 35°C · 31% · 28.5 / 32.0 GiB");
 	now += 500;
 	refreshCallback();
-	assert.deepEqual(statuses.at(-1), ["qwen-gpu-temperature", "41°C · 36°C · 32% · 29.0 / 32.0 GiB"]);
+	assert.deepEqual(statuses.at(-1), ["qwen-gpu-temperature",
+		`${orange}106°C${foreground.dim} · ${foreground.warning}101°C${foreground.dim} · 32% · 29.0 / 32.0 GiB`]);
 	handlers.get("session_compact")({}, ctx);
 	assert.equal(bound, 1, "compaction rebinds residency to the new generation");
 	handlers.get("session_shutdown")();

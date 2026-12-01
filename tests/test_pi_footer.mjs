@@ -11,12 +11,23 @@ import { formatCacheBreakdown } from "../integrations/pi/qwen-cache-residency.mj
 import { formatTemperatureStatus } from "../integrations/pi/qwen-gpu-temperature.mjs";
 
 const root = process.env.QWEN_TEST_PI_ROOT ?? join(homedir(), ".local/share/qwen-r9700/pi/0.84.2/node_modules/@earendil-works");
+
+function foregroundAt(text, offset, stripTerminalSequences) {
+  let foreground = "";
+  for (const match of text.matchAll(/\x1b\[(0?|39|[39][0-7]|38;[0-9;]+)m/g)) {
+    if (stripTerminalSequences(text.slice(0, match.index)).length > offset) break;
+    const code = match[1];
+    foreground = !code || code === "0" || code === "39" ? "" : code;
+  }
+  return foreground;
+}
+
 test("installed footer wraps with one VRAM cache label and bare memory usage after fan", {
   skip: !existsSync(join(root, "pi-coding-agent/dist/modes/interactive/components/footer.js")),
 }, async () => {
   const mod = path => import(pathToFileURL(join(root, path)));
   const { FooterComponent } = await mod("pi-coding-agent/dist/modes/interactive/components/footer.js");
-  const { initTheme } = await mod("pi-coding-agent/dist/modes/interactive/theme/theme.js");
+  const { initTheme, theme } = await mod("pi-coding-agent/dist/modes/interactive/theme/theme.js");
   const { stripTerminalSequences, visibleWidth } = await mod("pi-tui/dist/index.js");
   initTheme("dark", false);
   const statuses = new Map([
@@ -37,11 +48,12 @@ test("installed footer wraps with one VRAM cache label and bare memory usage aft
     getGitBranch: () => "main", getExtensionStatuses: () => statuses, getAvailableProviderCount: () => 2,
   });
   footer.setAutoCompactEnabled(true);
-  const wide = footer.render(1000).map(stripTerminalSequences);
+  const rendered = footer.render(1000);
+  const wide = rendered.map(stripTerminalSequences);
   assert.equal(wide.length, 1, "no hard break for path, model, or extension statuses");
   assert.ok(wide[0].indexOf("Cold 160") < wide[0].indexOf("40°C"));
-  assert.ok(wide[0].includes("(auto) • VRAM 60,000 · RAM 0"));
-  assert.ok(wide[0].includes("Cold 160 • 40°C · 38°C"));
+  assert.ok(wide[0].includes("(auto) · VRAM 60,000 · RAM 0"));
+  assert.ok(wide[0].includes("Cold 160 · 40°C · 38°C"));
   assert.ok(wide[0].includes("25% · 28.5 / 31.9 GiB • ↑4.8M"));
   assert.doesNotMatch(wide[0], /Cache [≈=]|\btok\b|\bGPU\b/);
   assert.equal(wide[0].match(/\bVRAM\b/g)?.length, 1);
@@ -51,13 +63,30 @@ test("installed footer wraps with one VRAM cache label and bare memory usage aft
   assert.ok(wide[0].indexOf("40°C") < wide[0].indexOf("↑4.8M"));
   assert.ok(wide[0].indexOf("↑4.8M") < wide[0].indexOf("(qwen-r9700)"));
   assert.ok(wide[0].includes("66,160 / 253,792 (26.1%)"));
-  assert.ok(wide[0].includes("(qwen-r9700) radiance-model-with-a-long-name"));
+  assert.ok(wide[0].includes("(qwen-r9700) radiance-model-with-a-long-name · xhigh"));
+  const separatorForeground = (text, separator = "·") => {
+    const start = wide[0].indexOf(text);
+    assert.notEqual(start, -1, `footer contains ${text}`);
+    return foregroundAt(rendered[0], start + text.indexOf(separator), stripTerminalSequences);
+  };
+  const normalForeground = separatorForeground("Synthetic session · 66,160");
+  assert.equal(normalForeground, "", "workspace separator uses the default foreground");
+  for (const text of ["(auto) · VRAM", "Cold 160 · 40°C", "radiance-model-with-a-long-name · xhigh"]) {
+    assert.equal(separatorForeground(text), normalForeground, `${text} uses the workspace separator foreground`);
+  }
+  const dimForeground = foregroundAt(theme.fg("dim", "·"), 0, stripTerminalSequences);
+  for (const text of ["60,000 · RAM", "40°C · 38°C"]) {
+    assert.equal(separatorForeground(text), dimForeground, `${text} stays dim`);
+  }
+  assert.equal(separatorForeground("GiB • ↑", "•"), dimForeground, "usage bullet stays dim");
   for (const width of [40, 80, 110, 180]) {
     const lines = footer.render(width);
     assert.ok(lines.every(line => visibleWidth(line) <= width));
     assert.equal(lines.map(stripTerminalSequences).join("").replace(/\s/g, ""), wide[0].replace(/\s/g, ""),
       `no missing or duplicated characters at width ${width}`);
   }
+  session.state.thinkingLevel = "off";
+  assert.match(stripTerminalSequences(footer.render(1000)[0]), /radiance-model-with-a-long-name · thinking off/);
 });
 
 async function compactionFooterFixture(t, { inMemory = false, postCompaction = false } = {}) {
@@ -107,7 +136,7 @@ test("installed footer preserves minimal Cold padding and safely wraps compact s
 }, async () => {
   const mod = path => import(pathToFileURL(join(root, path)));
   const { FooterComponent } = await mod("pi-coding-agent/dist/modes/interactive/components/footer.js");
-  const { initTheme } = await mod("pi-coding-agent/dist/modes/interactive/theme/theme.js");
+  const { initTheme, theme } = await mod("pi-coding-agent/dist/modes/interactive/theme/theme.js");
   const { stripTerminalSequences, visibleWidth } = await mod("pi-tui/dist/index.js");
   initTheme("dark", false);
   const statuses = new Map([["other", " \r\nalpha  \tbeta\rgamma\n  delta \t "]]);
@@ -126,10 +155,12 @@ test("installed footer preserves minimal Cold padding and safely wraps compact s
   const footer = new FooterComponent(session, {
     getGitBranch: () => "main", getExtensionStatuses: () => statuses, getAvailableProviderCount: () => 2,
   });
-  const offsets = text => {
-    const sensorSeparator = text.indexOf(" • ", text.indexOf("Cold"));
-    return { separators: [...text.slice(0, sensorSeparator + 3).matchAll(/[•·]/g)].map(match => match.index),
-      firstSensor: sensorSeparator + 3 };
+  const offsets = (text, sensors) => {
+    const firstSensor = text.indexOf(sensors);
+    assert.ok(firstSensor >= 3);
+    assert.equal(text.slice(firstSensor - 3, firstSensor), " · ");
+    return { separators: [...text.slice(0, firstSensor).matchAll(/[•·]/g)].map(match => match.index),
+      firstSensor };
   };
   let expectedOffsets;
   for (const cold of [0, 1, 9, 10, 70, 99, 100, 999]) {
@@ -155,8 +186,9 @@ test("installed footer preserves minimal Cold padding and safely wraps compact s
           assert.ok(renderedCold[1].length <= 2, "Cold reserves at most two blank columns");
           assert.ok(wide.endsWith("alpha beta gamma delta"), "ordinary statuses still normalize whitespace");
           assert.doesNotMatch(wide, /[\r\n\t]/, "status control characters cannot alter the footer layout");
-          expectedOffsets ??= offsets(wide);
-          assert.deepEqual(offsets(wide), expectedOffsets, `Cold changes keep the first sensor column stable: ${label}`);
+          const actualOffsets = offsets(wide, temperatureStatus);
+          expectedOffsets ??= actualOffsets;
+          assert.deepEqual(actualOffsets, expectedOffsets, `Cold changes keep the first sensor column stable: ${label}`);
           for (const width of [20, 40, 80, 110, 180]) {
             const lines = footer.render(width);
             assert.ok(lines.every(line => visibleWidth(line) <= width), `bounded wrapping: ${label}, width ${width}`);
@@ -173,8 +205,30 @@ test("installed footer preserves minimal Cold padding and safely wraps compact s
   assert.equal(example, "91°C · 41°C · 29% · 31.8 / 31.9 GiB");
   statuses.set("qwen-cache-residency", formatCacheBreakdown({ gpu: 60_000, ram: 0, diskSaved: 58_000, cold: 68 }));
   statuses.set("qwen-gpu-temperature", example);
-  assert.ok(footer.render(1000).map(stripTerminalSequences).join("").includes(`Cold \u00a068 • ${example}`),
+  assert.ok(footer.render(1000).map(stripTerminalSequences).join("").includes(`Cold \u00a068 · ${example}`),
     "only the Cold counter retains a single reserved blank in the reported example");
+
+  const dim = theme.getFgAnsi("dim").slice(2, -1);
+  for (const [junction_millicelsius, label, color] of [
+    [99_000, "99°C", dim],
+    [100_000, "100°C", theme.getFgAnsi("warning").slice(2, -1)],
+    [100_500, "100.5°C", theme.getFgAnsi("warning").slice(2, -1)],
+    [105_000, "105°C", "38;5;208"],
+    [105_500, "105.5°C", "38;5;208"],
+    [110_000, "110°C", theme.getFgAnsi("error").slice(2, -1)],
+  ]) {
+    statuses.set("qwen-gpu-temperature", formatTemperatureStatus({ junction_millicelsius,
+      edge_millicelsius: 60_000, fan_percent: 74,
+      vram_used_bytes: 28 * 1024 ** 3, vram_total_bytes: 32 * 1024 ** 3,
+    }, theme));
+    const [line] = footer.render(1000);
+    const plain = stripTerminalSequences(line);
+    assert.ok(plain.includes(`${label} · 60°C · 74% · 28.0 / 32.0 GiB`));
+    assert.equal(foregroundAt(line, plain.indexOf(label), stripTerminalSequences), color);
+    for (const part of ["· 60°C", "60°C", "74%", "28.0 / 32.0 GiB"]) {
+      assert.equal(foregroundAt(line, plain.indexOf(part), stripTerminalSequences), dim, part);
+    }
+  }
 });
 
 test("installed footer follows live checkpoint input and output without changing transcript usage", {

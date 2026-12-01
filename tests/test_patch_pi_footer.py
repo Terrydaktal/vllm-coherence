@@ -34,7 +34,11 @@ def configure_fixture(api: dict[str, object], root: Path) -> tuple[Path, bytes]:
     prefill_context_new = b"context-new-with-live-compaction-and-prefill\n"
     prefill_footer = compaction_footer.replace(live_context_new, prefill_context_new)
     spaced_context_new = b"context-new-with-live-compaction-and-prefill-and-spacing\n"
-    patched = prefill_footer.replace(prefill_context_new, spaced_context_new)
+    spaced_footer = prefill_footer.replace(prefill_context_new, spaced_context_new)
+    telemetry_separators = b"inline-cache-then-temperature-with-middle-dots\n"
+    telemetry_footer = spaced_footer.replace(grouped, telemetry_separators)
+    styled_separators = b"inline-cache-then-temperature-with-default-foreground-dots\n"
+    patched = telemetry_footer.replace(telemetry_separators, styled_separators)
     globals_ = api["run"].__globals__
     globals_.update(
         {
@@ -47,6 +51,8 @@ def configure_fixture(api: dict[str, object], root: Path) -> tuple[Path, bytes]:
             "GROUPED_SHA256": hashlib.sha256(grouped_footer).hexdigest(),
             "COMPACTION_SHA256": hashlib.sha256(compaction_footer).hexdigest(),
             "PREFILL_SHA256": hashlib.sha256(prefill_footer).hexdigest(),
+            "SPACING_SHA256": hashlib.sha256(spaced_footer).hexdigest(),
+            "TELEMETRY_SEPARATOR_SHA256": hashlib.sha256(telemetry_footer).hexdigest(),
             "PATCHED_SHA256": hashlib.sha256(patched).hexdigest(),
             "CONTEXT_OLD": context_old,
             "CONTEXT_NEW": context_new,
@@ -59,6 +65,8 @@ def configure_fixture(api: dict[str, object], root: Path) -> tuple[Path, bytes]:
             "PREFILL_CONTEXT_OLD": live_context_new,
             "PREFILL_CONTEXT_NEW": prefill_context_new,
             "SPACING_REPLACEMENTS": ((prefill_context_new, spaced_context_new),),
+            "TELEMETRY_SEPARATOR_REPLACEMENTS": ((grouped, telemetry_separators),),
+            "SEPARATOR_STYLE_REPLACEMENTS": ((telemetry_separators, styled_separators),),
         }
     )
     target = root / relative
@@ -88,6 +96,16 @@ def test_footer_patch_upgrades_base_and_legacy_states_idempotently(tmp_path: Pat
     api["run"](tmp_path, apply=True)
     assert target.read_bytes() == expected
     api["run"](tmp_path, apply=True)
+
+    target.write_bytes(b"context-new-with-live-compaction-and-prefill-and-spacing\none-continuous-footer\ninline-cache-then-temperature-with-group-separators\n")
+    api["run"](tmp_path, apply=True)
+    assert target.read_bytes() == expected
+    api["run"](tmp_path, apply=False)
+
+    target.write_bytes(b"context-new-with-live-compaction-and-prefill-and-spacing\none-continuous-footer\ninline-cache-then-temperature-with-middle-dots\n")
+    api["run"](tmp_path, apply=True)
+    assert target.read_bytes() == expected
+    api["run"](tmp_path, apply=False)
 
     target.write_bytes(b"context-new\ntruncate-footer\n")
     api["run"](tmp_path, apply=True)

@@ -210,14 +210,18 @@ reported; saved coverage for the previous generation is not credited to the new
 checkpoint. Unknown or stale measurements appear as unavailable, not zero.
 
 The two temperatures are **junction, then edge**, followed by fan percentage and
-`used / total GiB`. This pair reports the GPU's overall memory allocation, including
-model weights and caches; the `VRAM` token counter above describes this chat's cache.
+`used / total GiB`. Temperatures turn yellow at 100°C, orange at 105°C,
+and red at 110°C. The GiB pair reports the GPU's overall memory
+allocation, including model weights and caches. The `VRAM` token counter above
+describes this chat's cache.
 One file-locked probe per host/state reads temperatures, fan and VRAM once per
 second for all windows, including the Pi-opsec bridge. Scheduler/cache metadata
 refreshes every 0.5 seconds without copying GPU buffers. The footer omits the
-`Cache ≈` prefix and trailing `tok`. A thicker `•` separates context from VRAM
-coverage, Cold from the temperatures, and memory usage from Pi's usage totals.
-The thinner `·` separates values within those groups.
+`Cache ≈` prefix and trailing `tok`. The middle dots `·` before the cache
+counts and GPU temperatures and between the model and thinking level use the
+same foreground as the workspace separator. Dots within cache counts and
+sensor readings stay dim. A thicker `•` separates GPU memory usage from Pi's
+usage totals.
 
 ## Read the working spinner
 

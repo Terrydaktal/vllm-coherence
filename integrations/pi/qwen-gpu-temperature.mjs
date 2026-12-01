@@ -71,14 +71,19 @@ export function parseTemperatureSample(text, now = Date.now()) {
 	return sample;
 }
 
-function formatMilliCelsius(value) {
+function formatMilliCelsius(value, theme) {
 	const degrees = value / 1_000;
-	return `${Number.isInteger(degrees) ? degrees.toFixed(0) : degrees.toFixed(1)}°C`;
+	const text = `${Number.isInteger(degrees) ? degrees.toFixed(0) : degrees.toFixed(1)}°C`;
+    if (!theme || value < 100_000) return text;
+	const color = value >= 110_000 ? theme.getFgAnsi("error")
+        : value >= 105_000 ? "\x1b[38;5;208m" : theme.getFgAnsi("warning");
+	// Restore the enclosing footer colour for the separator and other readings.
+	return `${color}${text}${theme.getFgAnsi("dim")}`;
 }
 
-export function formatTemperatureStatus(sample) {
-	const temperatures = `${formatMilliCelsius(sample.junction_millicelsius)} · ` +
-		formatMilliCelsius(sample.edge_millicelsius);
+export function formatTemperatureStatus(sample, theme) {
+	const temperatures = `${formatMilliCelsius(sample.junction_millicelsius, theme)} · ` +
+		formatMilliCelsius(sample.edge_millicelsius, theme);
 	const parts = [temperatures];
 	if (Number.isSafeInteger(sample.fan_percent)) parts.push(`${sample.fan_percent}%`);
 	if (Number.isSafeInteger(sample.vram_used_bytes) && Number.isSafeInteger(sample.vram_total_bytes)) {
@@ -164,7 +169,7 @@ export default function qwenGpuTemperature(pi, { residency = new CacheResidencyT
 				validateSampleFile(samplePath);
 				sample = parseTemperatureSample(readFileSync(samplePath, "utf8"), now);
 			}
-			setStatus(formatTemperatureStatus(sample));
+			setStatus(formatTemperatureStatus(sample, activeUi?.theme));
 		}
 		catch {
 			setStatus(undefined);
