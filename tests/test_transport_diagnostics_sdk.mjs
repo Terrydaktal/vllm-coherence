@@ -130,11 +130,85 @@ test("throttled tool previews preserve all raw arguments and reject incomplete J
   }
 });
 
-test("Pi persists a complete tool continuation through the real extension and provider paths", installed, async (t) => {
+test("buffered tool arguments update the live preview without changing the final call", installed, async () => {
+  const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
+  const previewKey = Symbol.for("qwen-r9700:tool-argument-previews:v1");
+  const name = "manage_task_plan";
+  const id = "fixture-composite-call";
+  const header = '{"action":"revise"';
+  const final = { action: "revise", steps: [{ title: "confirmed step" }] };
+  const closed = ',"steps":[{"title":"confirmed step"}]}';
+  const partial = '{"action":"revise","steps":[{"title":"draft';
+  const provisional = '{"action":"revise","steps":[{"title":"draft only"}]}';
+
+  for (const complete of [true, false]) {
+    const responseId = `chatcmpl-buffered-preview-${complete}`;
+    const chunk = (delta, completion_tokens, previews, finish_reason = null) => ({
+      id: responseId, choices: [{ index: 0, delta, finish_reason }],
+      usage: { prompt_tokens: 50, completion_tokens, total_tokens: 50 + completion_tokens,
+        ...(previews ? { qwen_tool_argument_previews: previews } : {}) },
+    });
+    const call = (argumentsText) => ({ tool_calls: [{ index: 0, id, type: "function",
+      function: { name, arguments: argumentsText } }] });
+    const frames = [
+      chunk(call(header), 10),
+      chunk({}, 12, [{ index: 0, name: "another_tool", text: "mismatched preview" }]),
+      chunk({}, 15, [{ index: 0, name, text: partial }]),
+      chunk({}, 19, [{ index: 0, name, text: provisional }]),
+      chunk(call(complete ? closed : closed.slice(0, -1)), 23, [{ index: 0, name, text: "" }]),
+      chunk({}, 23, undefined, "tool_calls"),
+    ];
+    const response = frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n";
+    const result = stream(model, context, { apiKey: "synthetic", maxRetries: 0,
+      fetch: async () => new Response(response, { headers: { "Content-Type": "text/event-stream" } }) });
+    const previews = [], rawDeltas = [];
+    for await (const event of result) {
+      if (event[previewKey]) previews.push(...event[previewKey]);
+      if (event.type === "toolcall_delta") rawDeltas.push(event.delta);
+    }
+    assert.deepEqual(previews, [partial, provisional, ""].map(text => ({ id, name, text })));
+    assert.equal(rawDeltas.join(""), header + (complete ? closed : closed.slice(0, -1)));
+    const message = await result.result();
+    assert.equal(message.stopReason, complete ? "toolUse" : "error");
+    assert.doesNotMatch(JSON.stringify(message), /draft only|mismatched preview/);
+    if (complete) assert.deepEqual(message.content[0].arguments, final);
+  }
+});
+
+test("the installed SDK reads per-tool prefill from final SSE usage", installed, async () => {
+  const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
+  const ids = ["fixture-first", "fixture-second"];
+  const name = "fixture_tool";
+  const messages = [...context.messages, {
+    role: "assistant", api: model.api, provider: model.provider, model: model.id, stopReason: "toolUse",
+    content: ids.map((id) => ({ type: "toolCall", id, name, arguments: {} })), timestamp: 2,
+  }, ...ids.map((toolCallId) => ({ role: "toolResult", toolCallId, toolName: name, isError: false,
+    content: [{ type: "text", text: "synthetic result" }], timestamp: 3 }))];
+  const fetch = async (_url, init) => {
+    assert.deepEqual(JSON.parse(init.body).messages.slice(-2).map((m) => m.tool_call_id), ids);
+    const id = "chatcmpl-tool-prefill";
+    const frames = [
+      { id, choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
+      { id, choices: [], usage: { prompt_tokens: 1030, completion_tokens: 1, total_tokens: 1031,
+        prompt_tokens_details: { cached_tokens: 1000 }, qwen_tool_prefill: { total_tokens: 30, shared_tokens: 3,
+          tools: [{ tool_call_id: ids[1], tokens: 7 }, { tool_call_id: ids[0], tokens: 20 }] } } },
+    ];
+    return new Response(frames.map((frame) => "data: " + JSON.stringify(frame) + "\n\n").join("") + "data: [DONE]\n\n",
+      { headers: { "Content-Type": "text/event-stream" } });
+  };
+  const result = await stream(model, { ...context, messages }, { apiKey: "synthetic", fetch, maxRetries: 0 }).result();
+  assert.equal(result.stopReason, "stop");
+  assert.deepEqual(result[Symbol.for("qwen-r9700:tool-prefill:v1")], { toolCallIds: ids, tokens: 30,
+    sharedTokens: 3, toolTokens: [{ toolCallId: ids[0], tokens: 20 }, { toolCallId: ids[1], tokens: 7 }] });
+  assert.doesNotMatch(JSON.stringify(result), /qwen_tool_prefill|toolTokens|sharedTokens/);
+});
+
+test("Pi updates tool cards and reasoning footers while streaming and persists final timings", installed, async (t) => {
   const { createAgentSession } = await mod("pi-coding-agent/dist/core/sdk.js");
   const { SettingsManager } = await mod("pi-coding-agent/dist/core/settings-manager.js");
   const { SessionManager } = await mod("pi-coding-agent/dist/core/session-manager.js");
   const { DefaultResourceLoader } = await mod("pi-coding-agent/dist/core/resource-loader.js");
+  const { InteractiveMode } = await mod("pi-coding-agent/dist/modes/interactive/interactive-mode.js");
   const { stream } = await mod("pi-ai/dist/api/openai-completions.js");
   const directory = await mkdtemp(join(tmpdir(), "tool-cycle-sdk-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -156,20 +230,36 @@ test("Pi persists a complete tool continuation through the real extension and pr
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }, { projectTrusted: true });
   const resourceLoader = new DefaultResourceLoader({ cwd: directory, agentDir: directory, settingsManager,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-    additionalExtensionPaths: [extension], systemPrompt: "Synthetic tool cycle fixture." });
+    additionalExtensionPaths: [resolve("integrations/pi/qwen-response-metrics.mjs"), extension], systemPrompt: "Synthetic tool cycle fixture." });
   await resourceLoader.reload();
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
   const localModel = { ...model, baseUrl: "http://127.0.0.1:1/v1" };
   const nonces = [];
+  const ids = ["synthetic-tool-call-0", "synthetic-tool-call-1"];
   const fetch = async (_url, init) => {
+    assert.doesNotMatch(init.body, /qwenResponseMetrics|qwen_generated_blocks/);
     nonces.push(new Headers(init.headers).get("x-qwen-timing-id"));
-    const first = nonces.length === 1;
-    const delta = first ? { tool_calls: [0, 1].map((index) => ({ index, id: "synthetic-tool-call-" + index, type: "function",
-      function: { name: "fixture_tool", arguments: '{"query":"SYNTHETIC_PRIVATE_TOOL_ARGUMENT"}' } })) }
-      : { content: "SYNTHETIC_PRIVATE_ANSWER" };
-    const chunk = { id: "chatcmpl-synthetic-" + nonces.length,
-      choices: [{ index: 0, delta, finish_reason: first ? "tool_calls" : "stop" }] };
-    return new Response("data: " + JSON.stringify(chunk) + "\n\n" + "data: [DONE]\n\n",
+    const id = "chatcmpl-synthetic-" + nonces.length;
+    const chunk = (delta, finish_reason = null) => ({ id, choices: [{ index: 0, delta, finish_reason }] });
+    const frames = nonces.length === 1 ? [chunk({ reasoning_content: "SYNTHETIC_PRIVATE_PRE_TOOL_REASONING" }),
+      { ...chunk({ tool_calls: ids.map((id, index) => ({ index, id, type: "function",
+        function: { name: "fixture_tool", arguments: '{"query":"SYNTHETIC_PRIVATE_TOOL_ARGUMENT"}' } })) }, "tool_calls"),
+        usage: { prompt_tokens: 100000, completion_tokens: 43, total_tokens: 100043,
+          qwen_generated_blocks: [{ kind: "reasoning", tokens: 12 }] } }] : [
+      { ...chunk({ role: "assistant", content: "" }), usage: {
+        prompt_tokens: 100600, completion_tokens: 0, total_tokens: 100600,
+        prompt_tokens_details: { cached_tokens: 100000 }, qwen_tool_prefill: { total_tokens: 600, shared_tokens: 25,
+          tools: [{ tool_call_id: ids[0], tokens: 100 }, { tool_call_id: ids[1], tokens: 475 }] },
+      } },
+      chunk({ reasoning_content: "SYNTHETIC_PRIVATE_REASONING" }),
+      { ...chunk({ content: "SYNTHETIC_PRIVATE_ANSWER" }),
+        usage: { prompt_tokens: 100600, completion_tokens: 32, total_tokens: 100632,
+          qwen_generated_blocks: [{ kind: "reasoning", tokens: 15 }] } },
+      { ...chunk({}, "stop"),
+        usage: { prompt_tokens: 100600, completion_tokens: 61, total_tokens: 100661,
+          qwen_generated_blocks: [{ kind: "reasoning", tokens: 15 }, { kind: "text", tokens: 24 }] } },
+    ];
+    return new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
       { headers: { "Content-Type": "text/event-stream" } });
   };
   const modelRuntime = { getModel: () => localModel, getAvailableSnapshot: () => [localModel], hasConfiguredAuth: () => true,
@@ -180,6 +270,34 @@ test("Pi persists a complete tool continuation through the real extension and pr
     resourceLoader, sessionManager, settingsManager, tools: ["fixture_tool"] });
   t.after(() => session.dispose());
   await session.bindExtensions({ uiContext: { notify: () => {} } });
+  const updatedCards = [];
+  const generatedToolCalls = [];
+  let cardsAtReasoningStart;
+  let metricsAtAnswerStart;
+  let reasoningMetricsWhileAnswerStreams;
+  const live = { sessionManager, observedToolPrefills: new WeakSet(), toolResultCards: new WeakMap() };
+  session.subscribe((event) => {
+    const update = event.assistantMessageEvent;
+    if (update?.type === "toolcall_end") {
+      const id = event.message.content[update.contentIndex].id;
+      generatedToolCalls.push(event.message.qwenResponseMetrics?.toolCalls?.find(call => call.id === id));
+    }
+    if (event.type === "message_end" && event.message.role === "toolResult") {
+      const id = event.message.toolCallId;
+      live.toolResultCards.set(event.message, {
+        setPrefilledTokens: (tokens, batchSize, sharedTokens) => { updatedCards.push({ id, tokens, batchSize, sharedTokens }); },
+      });
+    }
+    if (event.assistantMessageEvent?.type === "thinking_start") cardsAtReasoningStart = updatedCards.slice();
+    if (event.assistantMessageEvent?.type === "text_start") metricsAtAnswerStart = event.message.qwenResponseMetrics;
+    const blockCounts = update?.[Symbol.for("qwen-r9700:generated-block-tokens:v1")];
+    if (metricsAtAnswerStart && blockCounts?.reasoning === 15 && blockCounts.text === undefined) {
+      reasoningMetricsWhileAnswerStreams = event.message.qwenResponseMetrics?.blocks[0];
+    }
+    if (event.type === "message_update" || event.type === "message_end") {
+      InteractiveMode.prototype.applyToolPrefill.call(live, event.assistantMessageEvent?.partial ?? event.message);
+    }
+  });
   await session.prompt("SYNTHETIC_PRIVATE_PROMPT");
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
   assert.equal(nonces.length, 2);
@@ -199,6 +317,54 @@ test("Pi persists a complete tool continuation through the real extension and pr
   assert.equal(continuation.continuation.firstOutputObserved, true);
   assert.equal(continuation.provider.attempts[0].idSha256, createHash("sha256").update(nonces[1]).digest("hex"));
   assert.doesNotMatch(persisted, /SYNTHETIC_PRIVATE|synthetic-tool-call|chatcmpl-synthetic/);
+  const reopened = SessionManager.open(sessionManager.getSessionFile());
+  const entries = reopened.getBranch();
+  const toolResults = entries.filter((entry) => entry.type === "message" && entry.message.role === "toolResult");
+  const assistant = entries.filter((entry) => entry.type === "message" && entry.message.role === "assistant");
+  assert.equal(assistant.length, 2);
+  assert.deepEqual(assistant[0].message.qwenResponseMetrics.blocks.map(row => row.index), [0]);
+  assert.equal(assistant[0].message.qwenResponseMetrics.total, undefined);
+  const toolCalls = assistant[0].message.qwenResponseMetrics.toolCalls;
+  assert.deepEqual(toolCalls, generatedToolCalls, "tool call generation metrics are available at the live boundary and survive reload");
+  assert.deepEqual(toolCalls.map(call => call.id), ids);
+  assert.ok(toolCalls.every(call => call.elapsedMs >= 0 && Number.isSafeInteger(call.tokens) && call.tokens > 0));
+  assert.equal(metricsAtAnswerStart?.blocks.length, 1);
+  assert.equal(metricsAtAnswerStart.blocks[0].index, 0);
+  assert.equal(reasoningMetricsWhileAnswerStreams?.tokens, 15);
+  assert.equal(reasoningMetricsWhileAnswerStreams?.exact, true);
+  assert.equal(assistant[0].message.qwenResponseMetrics.blocks[0].tokens, 12);
+  const final = assistant[1].message.qwenResponseMetrics;
+  assert.deepEqual(final.blocks.map(row => [row.index, row.tokens, row.exact]), [
+    [0, 15, true],
+    [1, 24, true],
+  ]);
+  assert.equal(final.total.tokens, 104);
+  assert.equal(final.total.estimated, undefined);
+  assert.equal(final.total.prefilledTokens, 600, "saved turn includes both results and their shared tokens once");
+  assert.equal(final.total.prefillEstimated, undefined);
+  assert.ok(final.total.elapsedMs >= final.blocks[0].elapsedMs + final.blocks[1].elapsedMs);
+  assert.equal(toolResults.length, 2);
+  assert.equal(toolResults.at(-1).message.toolCallId, ids[1]);
+  assert.deepEqual(updatedCards, [
+    { id: ids[0], tokens: 100, batchSize: 1, sharedTokens: undefined },
+    { id: ids[1], tokens: 475, batchSize: 1, sharedTokens: 25 },
+  ]);
+  assert.deepEqual(cardsAtReasoningStart, updatedCards);
+  assert.deepEqual(entries.filter((entry) => entry.qwenToolPrefill).map((entry) => entry.qwenToolPrefill), [
+    { toolResultEntryId: toolResults.at(-1).id, tokens: 600, batchSize: 2, sharedTokens: 25, toolTokens: [
+      { toolCallId: ids[0], tokens: 100, toolResultEntryId: toolResults[0].id },
+      { toolCallId: ids[1], tokens: 475, toolResultEntryId: toolResults[1].id },
+    ] },
+  ]);
+  assert.doesNotMatch(JSON.stringify(reopened.buildSessionContext().messages), /qwenToolPrefill|toolResultEntryId/);
+  InteractiveMode.prototype.renderSessionEntries.call({
+    sessionManager: reopened,
+    renderSessionItems(_messages, _options, prefillByResult) {
+      assert.equal(prefillByResult.get(toolResults[0].message)?.tokens, 100);
+      assert.equal(prefillByResult.get(toolResults[1].message)?.tokens, 475);
+      assert.equal(prefillByResult.get(toolResults[1].message)?.sharedTokens, 25);
+    },
+  }, reopened.buildContextEntries());
 });
 
 test("transport report survives session persistence and expands outside model context", installed, async (t) => {

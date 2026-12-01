@@ -185,6 +185,7 @@ def launch(args, pi_args):
             ROOT / "integrations/pi" / name
             for name in (
                 "qwen-progress.mjs",
+                "qwen-response-metrics.mjs",
                 "qwen-running-build-title.mjs",
                 "qwen-client-commands.mjs",
                 "qwen-gpu-temperature.mjs",

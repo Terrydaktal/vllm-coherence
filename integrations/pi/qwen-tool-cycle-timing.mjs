@@ -181,7 +181,7 @@ export function createToolCycleTiming({ now = () => performance.now(), recorder 
         mark("assistantReady");
         active.outcome = OUTCOMES.has(message.stopReason) ? message.stopReason : "unobserved";
         active.provider = providerRecord(message[PROVIDER], cycle.start);
-        active.usage = numeric(message.usage, ["input", "output", "reasoning", "cacheRead"]);
+        active.usage = numeric(message.usage, ["input", "output", "cacheRead"]);
       }
       if (message?.role === "toolResult") {
         const tool = tools.get(message.toolCallId);

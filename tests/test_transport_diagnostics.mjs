@@ -13,6 +13,41 @@ test("large tool argument previews are bounded independently for each tool", () 
   assert.equal(capture.previewToolArguments({ partialArgs: "short" }, 102), true);
 });
 
+test("buffered argument previews are bounded, safe and scoped to announced calls", () => {
+  const capture = createTransportDiagnostics();
+  const key = Symbol.for("qwen-r9700:tool-argument-previews:v1");
+  const output = { responseId: "response", content: [] };
+  const block = { name: "manage_task_plan", id: "trusted-id", arguments: { action: "revise" } };
+  const indexes = new Map([[1, block]]);
+  const preview = (entries, override = {}) => capture.toolArgumentPreviewUpdate(output, {
+    id: "response", choices: [{ index: 0, delta: {}, finish_reason: null }],
+    usage: { qwen_tool_argument_previews: entries }, ...override,
+  }, indexes);
+  const entry = { index: 1, name: block.name,
+    text: 'draft\u001b]0;title\u0007\n\u009b\u202e' };
+  const receipt = preview([entry]);
+  assert.equal(receipt.type, "usage_update");
+  assert.deepEqual(receipt[key], [{ id: block.id, name: block.name, text: "draft\\u001b]0;title\\u0007\\u000a\\u009b\\u202e" }]);
+  assert.ok(Object.isFrozen(receipt[key]) && Object.isFrozen(receipt[key][0]));
+  assert.deepEqual(block.arguments, { action: "revise" });
+  assert.equal(JSON.stringify(receipt), JSON.stringify({ type: "usage_update", partial: output }));
+  assert.equal(preview([{ ...entry, text: "" }])[key][0].text, "");
+  assert.equal(preview([{ ...entry, index: 0 }]), undefined);
+  assert.equal(preview([{ ...entry, name: "bash" }]), undefined);
+  assert.equal(preview([entry, entry]), undefined, "ambiguous duplicate indices are rejected");
+  assert.equal(preview([entry], { id: "other-response" }), undefined);
+  assert.equal(preview([entry], { choices: [] }), undefined);
+  assert.equal(preview([entry], { choices: [{ index: 1 }] }), undefined);
+  assert.equal(preview([entry], { choices: [{ index: 0, finish_reason: "tool_calls" }] }), undefined);
+  assert.equal(preview([{ ...entry, text: "æ".repeat(513) }]), undefined);
+  const bounded = preview([{ ...entry, text: "🙂".repeat(512) }])[key][0].text;
+  assert.equal(Array.from(bounded).length, 512);
+  const expanded = preview([{ ...entry, text: "\n".repeat(512) }])[key][0].text;
+  assert.equal(expanded.length, 512);
+  assert.ok(expanded.endsWith("…"));
+  assert.doesNotMatch(expanded, /[\u0000-\u001f]/);
+});
+
 const timeout = () => Object.assign(new Error("private URL, authorization or request content"),
   { name: "ConnectTimeoutError", code: "UND_ERR_CONNECT_TIMEOUT" });
 const sdkTimeout = () => Object.assign(new Error("Request timed out."), { name: "APIConnectionTimeoutError" });
@@ -118,6 +153,92 @@ test("retry and concurrent request records stay separate", async () => {
 });
 
 const local = "http://127.0.0.1:18080/v1/chat/completions";
+
+test("prefill uses explicit usage from the matching tool continuation", () => {
+  const capture = createTransportDiagnostics();
+  const key = Symbol.for("qwen-r9700:tool-prefill:v1");
+  const output = { responseId: "chatcmpl-continuation" };
+  const tool = { role: "tool", tool_call_id: "call-one" };
+  const usage = { prompt_tokens: 100600, prompt_tokens_details: { cached_tokens: 100000 } };
+  capture.trackToolPrefill({ messages: [tool, { role: "user", content: "new request" }] });
+  capture.observeToolPrefill(output, { id: output.responseId, choices: [], usage });
+  assert.equal(output[key], undefined);
+
+  capture.trackToolPrefill({ messages: [tool, { ...tool, tool_call_id: "call-two" }] });
+  capture.observeToolPrefill(output, { id: output.responseId, choices: [], usage: { prompt_tokens: 100600 } });
+  capture.observeToolPrefill(output, { id: "other-response", choices: [], usage });
+  capture.observeToolPrefill(output, { id: output.responseId, choices: [{ delta: {} }], usage });
+  assert.equal(output[key], undefined);
+  capture.observeToolPrefill(output, { id: output.responseId, choices: [], usage });
+  assert.deepEqual(output[key], { tokens: 600, toolCallIds: ["call-one", "call-two"] });
+  assert.equal(JSON.stringify(output), '{"responseId":"chatcmpl-continuation"}');
+
+  const cold = { responseId: "cold" };
+  capture.trackToolPrefill({ messages: [tool] });
+  capture.observeToolPrefill(cold, { id: cold.responseId, choices: [],
+    usage: { prompt_tokens: 100600, prompt_tokens_details: { cached_tokens: 0 } } });
+  assert.equal(cold[key].tokens, 100600);
+});
+
+test("exact tool prefill is scoped to the wire batch and conserved against final usage", () => {
+  const key = Symbol.for("qwen-r9700:tool-prefill:v1");
+  const ids = ["call-B", "__proto__"];
+  const tool = (id, tokens) => ({ tool_call_id: id, tokens });
+  const detail = { total_tokens: 9, shared_tokens: 2, tools: [tool(ids[1], 0), tool(ids[0], 7)] };
+  function capture(detail, total = 9) {
+    const provider = createTransportDiagnostics();
+    provider.trackToolPrefill({ messages: ids.map((id) => ({ role: "tool", tool_call_id: id })) });
+    const output = { responseId: "synthetic-prefill" };
+    provider.observeToolPrefill(output, { id: output.responseId, choices: [], usage: {
+      prompt_tokens: 1000 + total, prompt_tokens_details: { cached_tokens: 1000 }, qwen_tool_prefill: detail,
+    } });
+    assert.equal(JSON.stringify(output), '{"responseId":"synthetic-prefill"}');
+    return output[key];
+  }
+  const receipt = capture(detail);
+  assert.deepEqual(receipt, { toolCallIds: ids, tokens: 9, sharedTokens: 2, toolTokens: [
+    { toolCallId: ids[0], tokens: 7 }, { toolCallId: ids[1], tokens: 0 },
+  ] });
+  assert.ok(Object.isFrozen(receipt.toolTokens) && receipt.toolTokens.every(Object.isFrozen));
+  assert.deepEqual(capture({ total_tokens: 0, shared_tokens: 0, tools: ids.map((id) => tool(id, 0)) }, 0).toolTokens,
+    ids.map((toolCallId) => ({ toolCallId, tokens: 0 })));
+  for (const invalid of [undefined, null, {}, { ...detail, total_tokens: 8 }, { ...detail, shared_tokens: -1 },
+    { ...detail, shared_tokens: 10 }, { ...detail, shared_tokens: "2" }, { ...detail, tools: [] },
+    { ...detail, tools: [null, tool(ids[1], 7)] }, { ...detail, tools: [tool("another-call", 7), tool(ids[1], 0)] },
+    { ...detail, tools: [tool(ids[0], 0), tool(ids[0], 7)] },
+    ...[-1, 6, 7.5, "7", Number.MAX_SAFE_INTEGER + 1].map((n) => ({ ...detail, tools: [tool(ids[0], n), tool(ids[1], 0)] })),
+  ]) {
+    assert.deepEqual(capture(invalid), { toolCallIds: ids, tokens: 9 });
+  }
+});
+
+test("early tool prefill requires an authoritative breakdown on the matching assistant role frame", () => {
+  const key = Symbol.for("qwen-r9700:tool-prefill:v1");
+  const output = { responseId: "chatcmpl-tool-continuation" };
+  const capture = createTransportDiagnostics();
+  capture.trackToolPrefill({ messages: [{ role: "tool", tool_call_id: "call-one" }] });
+  const usage = { prompt_tokens: 106, prompt_tokens_details: { cached_tokens: 100 } };
+  const choices = [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }];
+  const breakdown = { total_tokens: 6, shared_tokens: 1, tools: [{ tool_call_id: "call-one", tokens: 5 }] };
+  const early = { id: output.responseId, choices, usage: { ...usage, qwen_tool_prefill: breakdown } };
+  for (const frame of [
+    { ...early, usage },
+    { ...early, id: "different-response" },
+    { ...early, choices: [{ index: 0, delta: { content: "ordinary text" } }] },
+    { ...early, choices: [{ ...choices[0], finish_reason: "stop" }] },
+    { ...early, usage: { prompt_tokens: 106, qwen_tool_prefill: breakdown } },
+    { ...early, usage: { ...usage, qwen_tool_prefill: { ...breakdown, shared_tokens: 2 } } },
+  ]) {
+    capture.observeToolPrefill(output, frame);
+    assert.equal(output[key], undefined);
+  }
+  capture.observeToolPrefill(output, early);
+  const receipt = output[key];
+  assert.deepEqual(receipt, { toolCallIds: ["call-one"], tokens: 6, sharedTokens: 1,
+    toolTokens: [{ toolCallId: "call-one", tokens: 5 }] });
+  capture.observeToolPrefill(output, { ...early, choices: [], usage });
+  assert.equal(output[key], receipt);
+});
 
 test("one failed local handshake retries the same JSON before submission", async () => {
   const attempts = [];

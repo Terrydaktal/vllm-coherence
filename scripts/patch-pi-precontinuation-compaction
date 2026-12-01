@@ -1444,7 +1444,6 @@ def allow_builtin_thinking_cache(patch: FilePatch) -> FilePatch:
 PATCHES += tuple(allow_builtin_thinking_cache(with_window_relative_stream_limit(patch))
                  for patch in STREAM_COMPACTION_PATCHES)
 
-
 PATCHES += tuple(
     FilePatch(
         relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js",
@@ -1863,6 +1862,299 @@ PATCHES += tuple(
 )
 
 
+PATCHES += (
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js",
+        preimage_sha256="bb34e517ffed0abf8fb7782d220d6fe10d3d4dcf4d23aa42cb127c63efffa903",
+        alternate_preimage_sha256=("af809d47818a3bf6a10173c167905e013ad7303261919a5a35a8466b801daf2e",),
+        old=b"""    appendMessage(message) {
+        const entry = {
+            type: "message",
+            id: generateId(this.byId),
+            parentId: this.leafId,
+            timestamp: new Date().toISOString(),
+            message,
+        };
+""",
+        new=b"""    appendMessage(message) {
+        const observation = message.role === "assistant" && message.provider === "qwen-r9700"
+            ? message[Symbol.for("qwen-r9700:tool-prefill:v1")] : undefined;
+        const receipt = observation ? this.getToolPrefillReceipt(observation) : undefined;
+        const entry = {
+            type: "message",
+            id: generateId(this.byId),
+            parentId: this.leafId,
+            timestamp: new Date().toISOString(),
+            message,
+            ...(receipt ? { qwenToolPrefill: receipt } : {}),
+        };
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js",
+        preimage_sha256="bb34e517ffed0abf8fb7782d220d6fe10d3d4dcf4d23aa42cb127c63efffa903",
+        alternate_preimage_sha256=("af809d47818a3bf6a10173c167905e013ad7303261919a5a35a8466b801daf2e",),
+        old=b"    /** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */\n",
+        new=b"""    /** Resolve the complete most recent tool batch in this selected branch. */
+    getToolPrefillReceipt(observation) {
+        const ids = observation?.toolCallIds;
+        const tokens = observation?.tokens;
+        if (!Array.isArray(ids) || ids.length < 1 || ids.length > 128 ||
+            !ids.every(id => typeof id === "string" && id.length > 0 && id.length <= 512) ||
+            new Set(ids).size !== ids.length || !Number.isSafeInteger(tokens) || tokens < 0) {
+            return undefined;
+        }
+        let entry = this.getLeafEntry();
+        let remaining = 512;
+        function previous(manager) {
+            while (entry && remaining-- > 0) {
+                const candidate = entry;
+                entry = candidate.parentId ? manager.getEntry(candidate.parentId) : undefined;
+                if (sessionEntryToContextMessages(candidate).length > 0) return candidate;
+            }
+            return undefined;
+        }
+        let toolResultEntryId;
+        for (let index = ids.length - 1; index >= 0; index--) {
+            const result = previous(this);
+            if (result?.type !== "message" || result.message?.role !== "toolResult" ||
+                result.message.toolCallId !== ids[index]) return undefined;
+            toolResultEntryId ??= result.id;
+        }
+        const owner = previous(this);
+        if (owner?.type !== "message" || owner.message?.role !== "assistant" ||
+            !Array.isArray(owner.message.content)) return undefined;
+        const calls = owner.message.content.filter(block => block?.type === "toolCall");
+        if (calls.length !== ids.length || calls.some((call, index) => call.id !== ids[index])) return undefined;
+        return { toolResultEntryId, tokens, batchSize: ids.length };
+    }
+    /** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */
+""",
+    ),
+)
+
+PATCHES += tuple(
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=old,
+        new=new,
+    )
+    for old, new in (
+        (
+            b"    pendingTools = new Map();\n",
+            b"""    pendingTools = new Map();
+    completedToolCards = new Map();
+    toolResultCards = new WeakMap();
+    observedToolPrefills = new WeakSet();
+""",
+        ),
+        (
+            b"""            case "agent_start":
+                this.pendingTools.clear();
+""",
+            b"""            case "agent_start":
+                this.pendingTools.clear();
+                this.completedToolCards.clear();
+""",
+        ),
+        (
+            b"""            case "message_update":
+                if (this.streamingComponent && event.message.role === "assistant") {
+""",
+            b"""            case "message_update":
+                this.applyToolPrefill(event.assistantMessageEvent?.partial);
+                if (this.streamingComponent && event.message.role === "assistant") {
+""",
+        ),
+        (
+            b"""            case "message_end":
+                if (event.message.role === "user")
+""",
+            b"""            case "message_end":
+                if (event.message.role === "toolResult") {
+                    const card = this.completedToolCards.get(event.message.toolCallId);
+                    this.completedToolCards.delete(event.message.toolCallId);
+                    if (card) this.toolResultCards.set(event.message, card);
+                }
+                this.applyToolPrefill(event.message);
+                if (event.message.role === "user")
+""",
+        ),
+        (
+            b"""                    component.updateResult({ ...event.result, isError: event.isError });
+                    this.pendingTools.delete(event.toolCallId);
+""",
+            b"""                    component.updateResult({ ...event.result, isError: event.isError });
+                    this.completedToolCards.set(event.toolCallId, component);
+                    this.pendingTools.delete(event.toolCallId);
+""",
+        ),
+        (
+            b"""                this.pendingTools.clear();
+                this.ui.requestRender();
+                break;
+            case "agent_settled":
+""",
+            b"""                this.pendingTools.clear();
+                this.completedToolCards.clear();
+                this.ui.requestRender();
+                break;
+            case "agent_settled":
+""",
+        ),
+        (
+            b"""    renderSessionItems(items, options = {}) {
+        this.pendingTools.clear();
+""",
+            b"""    applyToolPrefill(message) {
+        if (message?.role !== "assistant" || message.provider !== "qwen-r9700") return;
+        const observation = message[Symbol.for("qwen-r9700:tool-prefill:v1")];
+        if (!observation || typeof observation !== "object" || this.observedToolPrefills.has(observation)) return;
+        this.observedToolPrefills.add(observation);
+        const receipt = this.sessionManager.getToolPrefillReceipt(observation);
+        if (!receipt) return;
+        const target = this.sessionManager.getEntry(receipt.toolResultEntryId)?.message;
+        const card = this.toolResultCards.get(target);
+        card?.setPrefilledTokens?.(receipt.tokens, receipt.batchSize);
+    }
+    renderSessionItems(items, options = {}, prefillByResult) {
+        this.pendingTools.clear();
+        this.completedToolCards.clear();
+        this.toolResultCards = new WeakMap();
+        this.observedToolPrefills = new WeakSet();
+""",
+        ),
+        (
+            b"""                    component.updateResult(message);
+                    renderedPendingTools.delete(message.toolCallId);
+""",
+            b"""                    component.updateResult(message);
+                    this.toolResultCards.set(message, component);
+                    const receipt = prefillByResult?.get(message);
+                    if (receipt) component.setPrefilledTokens?.(receipt.tokens, receipt.batchSize);
+                    renderedPendingTools.delete(message.toolCallId);
+""",
+        ),
+        (
+            b"""    renderSessionEntries(entries, options = {}) {
+        const items = entries.flatMap((entry) => {
+            if (entry.type === "custom") {
+                return [entry];
+            }
+            return sessionEntryToContextMessages(entry);
+        });
+        this.renderSessionItems(items, options);
+    }
+""",
+            b"""    renderSessionEntries(entries, options = {}) {
+        const toolResults = new Map();
+        const prefillByResult = new WeakMap();
+        const items = entries.flatMap((entry) => {
+            if (entry.type === "custom") return [entry];
+            const messages = sessionEntryToContextMessages(entry);
+            if (entry.type === "message" && entry.message.role === "toolResult" && messages[0]) {
+                toolResults.set(entry.id, messages[0]);
+            }
+            const receipt = entry.qwenToolPrefill;
+            if (entry.type === "message" && entry.message.role === "assistant" &&
+                entry.message.provider === "qwen-r9700" && receipt &&
+                Number.isSafeInteger(receipt.tokens) && receipt.tokens >= 0 &&
+                Number.isSafeInteger(receipt.batchSize) && receipt.batchSize > 0 && receipt.batchSize <= 128) {
+                const target = toolResults.get(receipt.toolResultEntryId);
+                if (target && !prefillByResult.has(target)) prefillByResult.set(target, receipt);
+            }
+            return messages;
+        });
+        this.renderSessionItems(items, options, prefillByResult);
+    }
+""",
+        ),
+    )
+)
+
+
+# Keep the previous aggregate-only patch byte-for-byte as an accepted upgrade
+# input. Each replacement still authenticates against the full stock SDK file.
+def add_tool_prefill_breakdown(patch: FilePatch) -> FilePatch:
+    if b"    getToolPrefillReceipt(observation) {" in patch.new:
+        changes = (
+            (b"getToolPrefillReceipt(observation) {", b"getToolPrefillReceipt(observation, parentId = this.leafId) {"),
+            (b"let entry = this.getLeafEntry();", b"let entry = parentId ? this.getEntry(parentId) : undefined;"),
+            (b"let toolResultEntryId;", b"const results = new Array(ids.length);"),
+            (b"toolResultEntryId ??= result.id;", b"results[index] = result.id;"),
+            (b"        return { toolResultEntryId, tokens, batchSize: ids.length };",
+             b"""        const receipt = { toolResultEntryId: results.at(-1), tokens, batchSize: ids.length };
+        const { toolTokens, sharedTokens } = observation;
+        if (!Array.isArray(toolTokens) || toolTokens.length !== ids.length ||
+            !Number.isSafeInteger(sharedTokens) || sharedTokens < 0 || sharedTokens > tokens) return receipt;
+        let left = tokens - sharedTokens;
+        const rows = [];
+        for (let index = 0; index < ids.length; index++) {
+            const row = toolTokens[index];
+            if (row?.toolCallId !== ids[index] || !Number.isSafeInteger(row.tokens) ||
+                row.tokens < 0 || row.tokens > left) return receipt;
+            left -= row.tokens;
+            rows.push({ toolCallId: ids[index], toolResultEntryId: results[index], tokens: row.tokens });
+        }
+        return left === 0 ? { ...receipt, toolTokens: rows, sharedTokens } : receipt;
+    }
+    static toolPrefillCards(receipt) {
+        if (!receipt.toolTokens) return [receipt];
+        return receipt.toolTokens.map((row, index) => ({
+            toolResultEntryId: row.toolResultEntryId, tokens: row.tokens, batchSize: 1,
+            ...(index === receipt.toolTokens.length - 1 ? { sharedTokens: receipt.sharedTokens } : {}),
+        }));"""),
+        )
+    elif b"    applyToolPrefill(message) {" in patch.new:
+        changes = (
+            (b"""        const target = this.sessionManager.getEntry(receipt.toolResultEntryId)?.message;
+        const card = this.toolResultCards.get(target);
+        card?.setPrefilledTokens?.(receipt.tokens, receipt.batchSize);""",
+             b"""        for (const row of SessionManager.toolPrefillCards(receipt)) {
+            const target = this.sessionManager.getEntry(row.toolResultEntryId)?.message;
+            this.toolResultCards.get(target)?.setPrefilledTokens?.(row.tokens, row.batchSize, row.sharedTokens);
+        }"""),
+        )
+    elif b"if (receipt) component.setPrefilledTokens?." in patch.new:
+        changes = (
+            (b"component.setPrefilledTokens?.(receipt.tokens, receipt.batchSize);",
+             b"component.setPrefilledTokens?.(receipt.tokens, receipt.batchSize, receipt.sharedTokens);"),
+        )
+    elif b"const prefillByResult = new WeakMap();" in patch.new:
+        changes = (
+            (b"""                const target = toolResults.get(receipt.toolResultEntryId);
+                if (target && !prefillByResult.has(target)) prefillByResult.set(target, receipt);""",
+             b"""                let verified = receipt;
+                if (receipt.toolTokens !== undefined || receipt.sharedTokens !== undefined) {
+                    // Bind persisted counts to the original consecutive tool batch on this branch.
+                    // Never follow arbitrary result entry IDs supplied by session data.
+                    if (!Array.isArray(receipt.toolTokens) || receipt.toolTokens.length !== receipt.batchSize) return messages;
+                    verified = this.sessionManager.getToolPrefillReceipt({
+                        ...receipt, toolCallIds: receipt.toolTokens.map(row => row?.toolCallId),
+                    }, entry.parentId);
+                    if (!verified?.toolTokens || verified.toolResultEntryId !== receipt.toolResultEntryId ||
+                        verified.toolTokens.some((row, index) =>
+                            row.toolResultEntryId !== receipt.toolTokens[index].toolResultEntryId)) return messages;
+                }
+                for (const row of SessionManager.toolPrefillCards(verified)) {
+                    const target = toolResults.get(row.toolResultEntryId);
+                    if (target && !prefillByResult.has(target)) prefillByResult.set(target, row);
+                }"""),
+        )
+    else:
+        return patch
+    new = patch.new
+    for old, replacement in changes:
+        if new.count(old) != 1:
+            raise ValueError("ambiguous per-tool prefill patch")
+        new = new.replace(old, replacement)
+    return replace(patch, new=new, legacy=(*patch.legacy, patch.new))
+
+
+PATCHES = tuple(add_tool_prefill_breakdown(patch) for patch in PATCHES)
+
+
 # The coding-agent modules here already have authenticated changes in this
 # patch group. Every transform below also reverses unambiguously to stock Pi.
 MERMAID = "node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/mermaid.js"
@@ -1908,9 +2200,10 @@ export function streamingMermaidTransform(transform) {
     ),
 )
 ASSISTANT_RENDERER = "node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/assistant-message.js"
+ASSISTANT_RENDERER_PREIMAGE = "9214a98070719bca4d4162510c95627d61dda8850fe22071905a63a477f575a8"
 PATCHES += tuple(
     FilePatch(relative_path=ASSISTANT_RENDERER,
-              preimage_sha256="9214a98070719bca4d4162510c95627d61dda8850fe22071905a63a477f575a8",
+              preimage_sha256=ASSISTANT_RENDERER_PREIMAGE,
               old=old, new=new)
     for old, new in (
         (b'import { createMarkdownTransform } from "./markdown-transform.js";\n',
@@ -1944,16 +2237,416 @@ PATCHES += tuple(
     )
 )
 
-PATCHES += (
-    FilePatch(
-        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
-        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
-        old=b"""                    this.streamingMessage = event.message;
-                    this.streamingComponent.updateContent(this.streamingMessage, true);
-                    for (const content of this.streamingMessage.content) {
-                        if (content.type === "toolCall") {
+
+def add_response_block_rendering(patch: FilePatch) -> FilePatch:
+    if patch.relative_path != ASSISTANT_RENDERER:
+        return patch
+    updated = patch.new
+    for old, new in (
+        (b"        this.thinkingMarkdown = new Map();\n",
+         b"""        this.thinkingMarkdown = new Map();
+        const radiance = message.provider === "qwen-r9700";
+        const answerBg = radiance ? answerBackground : undefined;
+        const thinkingBg = radiance ? thinkingBackground : undefined;
+        const responseMetrics = radiance ? message.qwenResponseMetrics : undefined;
+        const blockMetrics = new Map();
+        if (Array.isArray(responseMetrics?.blocks)) {
+            for (const block of responseMetrics.blocks) {
+                if (Number.isSafeInteger(block?.index) && block.index >= 0 &&
+                    block.index < message.content.length && validResponseMetrics(block)) {
+                    blockMetrics.set(block.index, block);
+                }
+            }
+        }
+"""),
+        (b"                            italic: true,\n",
+         b"                            italic: true,\n                            bgColor: thinkingBg,\n"),
+        (b"                    component = new Markdown(text, this.outputPad, 0, this.markdownTheme, undefined, options);\n",
+         b"""                    const style = answerBg ? { bgColor: answerBg } : undefined;
+                    component = new Markdown(text, this.outputPad, 0, this.markdownTheme, style, options);
+"""),
+        (b"                this.streamingTextBlocks?.set(i, component);\n                this.contentContainer.addChild(component);\n",
+         b"""                this.streamingTextBlocks?.set(i, component);
+                this.contentContainer.addChild(component);
+                this.addResponseMetrics(blockMetrics.get(i), answerBg);
+"""),
+        (b"                const thinkingBlocks = [];\n",
+         b"""                const thinkingBlocks = [];
+                const thinkingMetrics = [];
+"""),
+    ):
+        if old in updated:
+            updated = updated.replace(old, new)
+    if updated == patch.new:
+        return patch
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
+
+
+PATCHES = tuple(add_response_block_rendering(patch) for patch in PATCHES)
+PATCHES += tuple(
+    FilePatch(relative_path=ASSISTANT_RENDERER, preimage_sha256=ASSISTANT_RENDERER_PREIMAGE,
+              old=old, new=new, legacy=tuple(legacy))
+    for old, new, *legacy in (
+        (b'const OSC133_ZONE_FINAL = "\\x1b]133;C\\x07";\n',
+         br'''const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
+function softenResponseBackground(ansi, strength, darkIndex, lightIndex) {
+    const rgb = /^\x1b\[48;2;(\d+);(\d+);(\d+)m$/.exec(ansi);
+    if (rgb) {
+        const [r, g, b] = rgb.slice(1).map(Number);
+        const base = (0.2126 * r + 0.7152 * g + 0.0722 * b) >= 128 ? 255 : 0;
+        const blend = (channel) => Math.round(base + (channel - base) * strength);
+        return `\x1b[48;2;${blend(r)};${blend(g)};${blend(b)}m`;
+    }
+    const indexed = /^\x1b\[48;5;(\d+)m$/.exec(ansi);
+    if (!indexed || Number(indexed[1]) < 16) return ansi;
+    const index = Number(indexed[1]);
+    const cube = [0, 95, 135, 175, 215, 255];
+    const offset = index - 16;
+    const light = index >= 232
+        ? index >= 244
+        : (0.2126 * cube[Math.floor(offset / 36)] + 0.7152 * cube[Math.floor(offset / 6) % 6] + 0.0722 * cube[offset % 6]) >= 128;
+    return `\x1b[48;5;${light ? lightIndex : darkIndex}m`;
+}
+function responseBackground(color, strength, darkIndex, lightIndex) {
+    let source;
+    let background;
+    return (text) => {
+        const ansi = theme.getBgAnsi(color);
+        if (ansi !== source) {
+            source = ansi;
+            background = softenResponseBackground(ansi, strength, darkIndex, lightIndex);
+        }
+        return `${background}${text}\x1b[49m`;
+    };
+}
+const answerBackground = responseBackground("customMessageBg", 0.5, 233, 254);
+const thinkingBackground = responseBackground("toolPendingBg", 0.35, 232, 255);
+function validResponseMetrics(metrics) {
+    return Number.isFinite(metrics?.elapsedMs) && metrics.elapsedMs >= 0 &&
+        Number.isSafeInteger(metrics.tokens) && metrics.tokens >= 0;
+}
+''',
+         b'''const OSC133_ZONE_FINAL = "\\x1b]133;C\\x07";
+const answerBackground = (text) => theme.bg("customMessageBg", text);
+const thinkingBackground = (text) => theme.bg("toolPendingBg", text);
+function validResponseMetrics(metrics) {
+    return Number.isFinite(metrics?.elapsedMs) && metrics.elapsedMs >= 0 &&
+        Number.isSafeInteger(metrics.tokens) && metrics.tokens >= 0;
+}
+'''),
+        (b"    render(width) {\n",
+         b"""    addResponseMetrics(metrics, background, total = false) {
+        if (!validResponseMetrics(metrics)) return;
+        const elapsed = metrics.elapsedMs < 60000
+            ? `${(metrics.elapsedMs / 1000).toFixed(1)}s`
+            : `${Math.floor(metrics.elapsedMs / 60000)}m ${Math.floor(metrics.elapsedMs % 60000 / 1000)}s`;
+        const tokens = metrics.tokens.toLocaleString("en-GB");
+        const units = `${!total || metrics.estimated ? "~" : ""}${tokens} tok`;
+        const label = `${total ? "Total" : "Took"} ${elapsed} (${units})`;
+        if (total) this.contentContainer.addChild(new Spacer(1));
+        this.contentContainer.addChild(new Text(theme.fg("muted", label), this.outputPad, 0, background));
+    }
+    render(width) {
+"""),
+        (b"                        thinkingBlocks.push(thinking);\n",
+         b"""                        thinkingBlocks.push(thinking);
+                        thinkingMetrics.push(blockMetrics.get(i));
+"""),
+        (b'                    this.contentContainer.addChild(new Text(theme.italic(theme.fg("thinkingText", this.hiddenThinkingLabel)), this.outputPad, 0));\n',
+         b'                    this.contentContainer.addChild(new Text(theme.italic(theme.fg("thinkingText", this.hiddenThinkingLabel)), this.outputPad, 0, thinkingBg));\n'),
+        (b"                if (hasVisibleContentAfter) {\n",
+         b"""                if (thinkingMetrics.every(Boolean)) {
+                    const elapsedMs = thinkingMetrics.reduce((sum, item) => sum + item.elapsedMs, 0);
+                    const tokens = thinkingMetrics.reduce((sum, item) => sum + item.tokens, 0);
+                    this.addResponseMetrics({ elapsedMs, tokens }, thinkingBg);
+                }
+                if (hasVisibleContentAfter) {
+"""),
+        (b"        // Check if incomplete/failed - show after partial content.\n",
+         b"""        if (!isStreaming && hasVisibleContent) this.addResponseMetrics(responseMetrics?.total, undefined, true);
+        // Check if incomplete/failed - show after partial content.
+"""),
+    )
+)
+
+
+def join_response_blocks(patch: FilePatch) -> FilePatch:
+    if patch.relative_path != ASSISTANT_RENDERER:
+        return patch
+    updated = patch.new.replace(b"        if (total) this.contentContainer.addChild(new Spacer(1));\n", b"")
+    updated = updated.replace(
+        b"this.addResponseMetrics(responseMetrics?.total, undefined, true);",
+        b"this.addResponseMetrics(responseMetrics?.total, answerBg, true);",
+    )
+    if updated == patch.new:
+        return patch
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
+
+
+PATCHES = tuple(join_response_blocks(patch) for patch in PATCHES)
+
+
+def pad_response_blocks(patch: FilePatch) -> FilePatch:
+    if patch.relative_path != ASSISTANT_RENDERER:
+        return patch
+    updated = patch.new
+    for old, new in (
+        (b'const thinkingBackground = responseBackground("toolPendingBg", 0.35, 232, 255);\n',
+         b'''const thinkingBackground = responseBackground("toolPendingBg", 0.35, 232, 255);
+function responsePadding(background) {
+    let width, paint, rows;
+    return {
+        render(columns) {
+            const color = background("");
+            if (columns !== width || color !== paint) {
+                width = columns;
+                paint = color;
+                rows = Object.freeze([background(" ".repeat(columns))]);
+            }
+            return rows;
+        },
+    };
+}
+// Separate padding rows keep the Markdown's incremental rendering enabled.
+const answerPadding = responsePadding(answerBackground);
+const thinkingPadding = responsePadding(thinkingBackground);
+'''),
+        (b'        this.contentContainer.addChild(new Text(theme.fg("muted", label), this.outputPad, 0, background));\n',
+         b'''        this.contentContainer.addChild(background === thinkingBackground ? thinkingPadding : answerPadding);
+        this.contentContainer.addChild(new Text(theme.fg("muted", label), this.outputPad, 0, background));
+'''),
+        (b"        const responseMetrics = radiance ? message.qwenResponseMetrics : undefined;\n",
+         b"""        const responseMetrics = radiance ? message.qwenResponseMetrics : undefined;
+        const total = isStreaming ? undefined : responseMetrics?.total;
+        const lastAnswer = validResponseMetrics(total)
+            ? message.content.findLastIndex((block) => block.type === "text" && block.text.trim()) : -1;
+"""),
+        (b"""                this.streamingTextBlocks?.set(i, component);
+                this.contentContainer.addChild(component);
+                this.addResponseMetrics(blockMetrics.get(i), answerBg);
 """,
-        new=b"""                    this.streamingMessage = event.message;
+         b"""                this.streamingTextBlocks?.set(i, component);
+                if (radiance) this.contentContainer.addChild(answerPadding);
+                this.contentContainer.addChild(component);
+                this.addResponseMetrics(blockMetrics.get(i), answerBg);
+                if (i === lastAnswer) this.addResponseMetrics(total, answerBg, true);
+                if (radiance) this.contentContainer.addChild(answerPadding);
+"""),
+        (b"                if (hasVisibleContentAfter) {\n",
+         b"""                if (radiance) this.contentContainer.addChild(thinkingPadding);
+                if (hasVisibleContentAfter) {
+"""),
+        (b"""        if (!isStreaming && hasVisibleContent) this.addResponseMetrics(responseMetrics?.total, answerBg, true);
+        // Check if incomplete/failed - show after partial content.
+""",
+         b"        // Show incomplete or failed response notices after the rendered blocks.\n"),
+    ):
+        updated = updated.replace(old, new)
+    if updated == patch.new:
+        return patch
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
+
+
+PATCHES = tuple(pad_response_blocks(patch) for patch in PATCHES)
+
+
+def swap_response_backgrounds(patch: FilePatch) -> FilePatch:
+    answer = b'const answerBackground = responseBackground("customMessageBg", 0.5, 233, 254);'
+    thinking = b'const thinkingBackground = responseBackground("toolPendingBg", 0.35, 232, 255);'
+    if patch.relative_path != ASSISTANT_RENDERER or thinking not in patch.new:
+        return patch
+    black = br'''(text) => {
+    const color = theme.getColorMode() === "truecolor" ? "\x1b[48;2;0;0;0m" : "\x1b[48;5;16m";
+    return `${color}${text}\x1b[49m`;
+};'''
+    previous = patch.new.replace(thinking, b"const thinkingBackground = " + black)
+    updated = patch.new.replace(answer, b"const answerBackground = " + black).replace(
+        thinking, answer.replace(b"answerBackground", b"thinkingBackground", 1)
+    )
+    return replace(patch, new=updated, legacy=(previous, patch.new, *patch.legacy))
+
+
+PATCHES = tuple(swap_response_backgrounds(patch) for patch in PATCHES)
+
+
+def label_response_timing(patch: FilePatch) -> FilePatch:
+    old = b'''        const label = `${total ? "Total" : "Took"} ${elapsed} (${units})`;
+        this.contentContainer.addChild(background === thinkingBackground ? thinkingPadding : answerPadding);
+'''
+    if patch.relative_path != ASSISTANT_RENDERER or old not in patch.new:
+        return patch
+    new = b'''        const reasoning = background === thinkingBackground;
+        const kind = total ? "Total" : reasoning ? "Reasoning" : "Answer";
+        const label = `${kind} ${elapsed} (${units})`;
+        this.contentContainer.addChild(reasoning ? thinkingPadding : answerPadding);
+'''
+    return replace(patch, new=patch.new.replace(old, new), legacy=(patch.new, *patch.legacy))
+
+
+PATCHES = tuple(label_response_timing(patch) for patch in PATCHES)
+
+
+def label_commentary(patch: FilePatch) -> FilePatch:
+    if patch.relative_path != ASSISTANT_RENDERER:
+        return patch
+    updated = patch.new
+    for old, new in (
+        (b"    addResponseMetrics(metrics, background, total = false) {\n",
+         b"    addResponseMetrics(metrics, background, kind) {\n"),
+        (b'''        const units = `${!total || metrics.estimated ? "~" : ""}${tokens} tok`;
+        const reasoning = background === thinkingBackground;
+        const kind = total ? "Total" : reasoning ? "Reasoning" : "Answer";
+''',
+         b'''        const units = `${kind !== "Total" || metrics.estimated ? "~" : ""}${tokens} tok`;
+        const reasoning = background === thinkingBackground;
+'''),
+        (b"        const total = isStreaming ? undefined : responseMetrics?.total;\n",
+         b'''        const hasToolCalls = message.content.some((block) => block.type === "toolCall");
+        const total = isStreaming ? undefined : responseMetrics?.total;
+'''),
+        (b"""                this.addResponseMetrics(blockMetrics.get(i), answerBg);
+                if (i === lastAnswer) this.addResponseMetrics(total, answerBg, true);
+""",
+         b'''                this.addResponseMetrics(blockMetrics.get(i), answerBg, hasToolCalls ? "Commentary" : "Answer");
+                if (i === lastAnswer) this.addResponseMetrics(total, answerBg, "Total");
+'''),
+        (b"                    this.addResponseMetrics({ elapsedMs, tokens }, thinkingBg);\n",
+         b'                    this.addResponseMetrics({ elapsedMs, tokens }, thinkingBg, "Reasoning");\n'),
+    ):
+        updated = updated.replace(old, new)
+    if updated == patch.new:
+        return patch
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
+
+
+PATCHES = tuple(label_commentary(patch) for patch in PATCHES)
+
+
+def label_turn_totals(patch: FilePatch) -> FilePatch:
+    old = b'        const label = `${kind} ${elapsed} (${units})`;\n'
+    if patch.relative_path != ASSISTANT_RENDERER or old not in patch.new:
+        return patch
+    new = """        let counts = units;
+        if (kind === "Total") {
+            counts += " generated";
+            if (Number.isSafeInteger(metrics.prefilledTokens) && metrics.prefilledTokens >= 0) {
+                const prefilled = metrics.prefilledTokens.toLocaleString("en-GB");
+                counts += ` · ${metrics.prefillEstimated ? "~" : ""}${prefilled} tok prefilled`;
+            }
+        }
+        const label = `${kind} ${elapsed} (${counts})`;
+""".encode("utf-8")
+    return replace(patch, new=patch.new.replace(old, new), legacy=(patch.new, *patch.legacy))
+
+
+PATCHES = tuple(label_turn_totals(patch) for patch in PATCHES)
+
+
+def render_exact_response_counts(patch: FilePatch) -> FilePatch:
+    if patch.relative_path != ASSISTANT_RENDERER:
+        return patch
+    updated = patch.new.replace(
+        b'        const units = `${kind !== "Total" || metrics.estimated ? "~" : ""}${tokens} tok`;\n',
+        b'''        const estimated = kind === "Total" ? metrics.estimated : metrics.exact !== true;
+        const units = `${estimated ? "~" : ""}${tokens} tok`;
+''',
+    ).replace(
+        b'                    this.addResponseMetrics({ elapsedMs, tokens }, thinkingBg, "Reasoning");\n',
+        b'''                    const exact = thinkingMetrics.every((item) => item.exact === true);
+                    this.addResponseMetrics({ elapsedMs, tokens, exact }, thinkingBg, "Reasoning");
+''',
+    )
+    if updated == patch.new:
+        return patch
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
+
+
+PATCHES = tuple(render_exact_response_counts(patch) for patch in PATCHES)
+
+
+def trim_finished_turn_padding(patch: FilePatch) -> FilePatch:
+    old = b'''                if (i === lastAnswer) this.addResponseMetrics(total, answerBg, "Total");
+                if (radiance) this.contentContainer.addChild(answerPadding);
+'''
+    if patch.relative_path != ASSISTANT_RENDERER or old not in patch.new:
+        return patch
+    new = b'''                if (i === lastAnswer) {
+                    // The next message or the editor already supplies its own padding.
+                    this.addResponseMetrics(total, answerBg, "Total");
+                } else if (radiance) this.contentContainer.addChild(answerPadding);
+'''
+    return replace(patch, new=patch.new.replace(old, new), legacy=(patch.new, *patch.legacy))
+
+
+PATCHES = tuple(trim_finished_turn_padding(patch) for patch in PATCHES)
+
+
+def format_combined_turn_total(patch: FilePatch) -> FilePatch:
+    old = """        let counts = units;
+        if (kind === "Total") {
+            counts += " generated";
+            if (Number.isSafeInteger(metrics.prefilledTokens) && metrics.prefilledTokens >= 0) {
+                const prefilled = metrics.prefilledTokens.toLocaleString("en-GB");
+                counts += ` · ${metrics.prefillEstimated ? "~" : ""}${prefilled} tok prefilled`;
+            }
+        }
+        const label = `${kind} ${elapsed} (${counts})`;
+""".encode("utf-8")
+    if patch.relative_path != ASSISTANT_RENDERER or old not in patch.new:
+        return patch
+    new = """        let label = `${kind} ${elapsed} · ${units}`;
+        if (kind === "Total") {
+            const prefilled = metrics.prefilledTokens;
+            const combined = Number.isSafeInteger(prefilled) && prefilled >= 0 ? metrics.tokens + prefilled : undefined;
+            if (Number.isSafeInteger(combined)) {
+                const total = `${metrics.estimated || metrics.prefillEstimated ? "~" : ""}${combined.toLocaleString("en-GB")}`;
+                const generated = `${estimated ? "~" : ""}${tokens}`;
+                const prefillCount = `${metrics.prefillEstimated ? "~" : ""}${prefilled.toLocaleString("en-GB")}`;
+                label = `Total ${elapsed} · ${total} tok (${generated} generated · ${prefillCount} prefilled)`;
+            } else {
+                label = `Total ${elapsed} · ${units} generated`;
+            }
+        }
+""".encode("utf-8")
+    previous = new.replace("${elapsed} · ${units}`".encode(), b"${elapsed} (${units})`", 1)
+    return replace(patch, new=patch.new.replace(old, new),
+                   legacy=(patch.new.replace(old, previous), patch.new, *patch.legacy))
+
+
+PATCHES = tuple(format_combined_turn_total(patch) for patch in PATCHES)
+PATCHES += tuple(
+    FilePatch(relative_path=ASSISTANT_RENDERER, preimage_sha256=ASSISTANT_RENDERER_PREIMAGE,
+              old=old, new=new)
+    for old, new in (
+        (b"    invalidate() {\n",
+         b'''    get endsWithTurnTotal() {
+        const message = this.lastMessage;
+        return !this.isStreaming && !this.hasToolCalls && message?.provider === "qwen-r9700" &&
+            message.stopReason === "stop" && validResponseMetrics(message.qwenResponseMetrics?.total) &&
+            message.content.findLast((block) => (block.type === "text" && block.text.trim()) ||
+                (block.type === "thinking" && block.thinking.trim()))?.type === "text";
+    }
+    invalidate() {
+'''),
+        (b"        if (hasVisibleContent) {\n            this.contentContainer.addChild(new Spacer(1));\n",
+         b"        if (hasVisibleContent && !radiance) {\n            this.contentContainer.addChild(new Spacer(1));\n"),
+        (b"                const hasVisibleContentAfter = message.content\n",
+         b"                const hasVisibleContentAfter = !radiance && message.content\n"),
+        (b"                if (this.hideThinkingBlock) {\n",
+         b"""                if (radiance) this.contentContainer.addChild(thinkingPadding);
+                if (this.hideThinkingBlock) {
+"""),
+        (b'''        // Length stops can happen before a tool call is complete, so surface them here too.
+        const hasToolCalls = message.content.some((c) => c.type === "toolCall");
+        this.hasToolCalls = hasToolCalls;
+''',
+         b'''        // Length stops can happen before a tool call is complete, so surface them here too.
+        this.hasToolCalls = hasToolCalls;
+'''),
+    )
+)
+
+INTERACTIVE_STREAM_RENDER = b"""                    this.streamingMessage = event.message;
                     const update = event.message.provider === "qwen-r9700" ? event.assistantMessageEvent : undefined;
                     if (update?.type === "usage_update") {
                         this.ui.requestRender(); // Refresh the footer without rebuilding message or tool components.
@@ -1967,8 +2660,172 @@ PATCHES += (
                         ? [this.streamingMessage.content[index]] : this.streamingMessage.content;
                     for (const content of changed) {
                         if (content.type === "toolCall") {
+"""
+INTERACTIVE_STREAM_RENDER_WITH_COUNTS = INTERACTIVE_STREAM_RENDER.replace(
+    b"                        this.ui.requestRender(); // Refresh the footer without rebuilding message or tool components.\n",
+    b"""                        if (update[Symbol.for("qwen-r9700:generated-block-tokens:v1")]) {
+                            this.streamingComponent.updateContent(this.streamingMessage, true);
+                        }
+                        this.ui.requestRender();
 """,
+)
+PATCHES += (
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=b"""                    this.streamingMessage = event.message;
+                    this.streamingComponent.updateContent(this.streamingMessage, true);
+                    for (const content of this.streamingMessage.content) {
+                        if (content.type === "toolCall") {
+""",
+        new=INTERACTIVE_STREAM_RENDER_WITH_COUNTS.replace(
+            b"                    if (update?.type === \"usage_update\") {\n",
+            b"""                    if (update?.type === "usage_update") {
+                        for (const preview of update[Symbol.for("qwen-r9700:tool-argument-previews:v1")] ?? []) {
+                            const tool = this.pendingTools.get(preview.id);
+                            if (tool?.toolName === preview.name) tool.setArgumentPreview(preview.text);
+                        }
+""",
+        ),
+        legacy=(INTERACTIVE_STREAM_RENDER, INTERACTIVE_STREAM_RENDER_WITH_COUNTS),
     ),
+)
+
+
+PATCHES += tuple(
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=old, new=new, legacy=tuple(legacy),
+    )
+    for old, new, *legacy in (
+        (b"""                                const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
+                                    showImages: this.settingsManager.getShowImages(),
+""",
+         b"""                                const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
+                                    compactSpacing: this.useCompactToolSpacing(event.message.provider),
+                                    showImages: this.settingsManager.getShowImages(),
+""",
+         b"""                                const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
+                                    compactSpacing: event.message.provider === "qwen-r9700",
+                                    showImages: this.settingsManager.getShowImages(),
+"""),
+        (b"""                    component = new ToolExecutionComponent(event.toolName, event.toolCallId, event.args, {
+                        showImages: this.settingsManager.getShowImages(),
+""",
+         b"""                    component = new ToolExecutionComponent(event.toolName, event.toolCallId, event.args, {
+                        compactSpacing: this.useCompactToolSpacing(this.session.model?.provider),
+                        showImages: this.settingsManager.getShowImages(),
+""",
+         b"""                    component = new ToolExecutionComponent(event.toolName, event.toolCallId, event.args, {
+                        compactSpacing: this.session.model?.provider === "qwen-r9700",
+                        showImages: this.settingsManager.getShowImages(),
+"""),
+        (b"""                        const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
+                            showImages: this.settingsManager.getShowImages(),
+""",
+         b"""                        const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
+                            compactSpacing: this.useCompactToolSpacing(message.provider),
+                            showImages: this.settingsManager.getShowImages(),
+""",
+         b"""                        const component = new ToolExecutionComponent(content.name, content.id, content.arguments, {
+                            compactSpacing: message.provider === "qwen-r9700",
+                            showImages: this.settingsManager.getShowImages(),
+"""),
+        (b"""                if (textContent) {
+                    if (this.chatContainer.children.length > 0) {
+                        this.chatContainer.addChild(new Spacer(1));
+                    }
+                    const skillBlock = parseSkillBlock(textContent);
+""",
+         b"""                if (textContent) {
+                    const skillBlock = parseSkillBlock(textContent);
+                    const previous = this.chatContainer.children.at(-1);
+                    if (previous && (previous === this.lastStatusText || skillBlock ||
+                        (previous instanceof AssistantMessageComponent && previous.endsWithTurnTotal) ||
+                        this.session.model?.provider !== "qwen-r9700")) {
+                        this.chatContainer.addChild(new Spacer(1));
+                    }
+""",
+         b"""                if (textContent) {
+                    const skillBlock = parseSkillBlock(textContent);
+                    const previous = this.chatContainer.children.at(-1);
+                    if (previous && (previous === this.lastStatusText || skillBlock ||
+                        this.session.model?.provider !== "qwen-r9700")) {
+                        this.chatContainer.addChild(new Spacer(1));
+                    }
+""",
+         b"""                if (textContent) {
+                    const skillBlock = parseSkillBlock(textContent);
+                    if (this.chatContainer.children.length > 0 &&
+                        (skillBlock || this.session.model?.provider !== "qwen-r9700")) {
+                        this.chatContainer.addChild(new Spacer(1));
+                    }
+"""),
+        (b"    addMessageToChat(message, options) {\n",
+         b"""    useCompactToolSpacing(provider) {
+        if (provider !== "qwen-r9700") return false;
+        // An assistant message containing only tool calls has no visible rows.
+        const previous = this.chatContainer.children.findLast((child) =>
+            !(child instanceof AssistantMessageComponent && child.contentContainer.children.length === 0));
+        return !(previous instanceof ToolExecutionComponent);
+    }
+    addMessageToChat(message, options) {
+"""),
+    )
+)
+
+
+PATCHES += tuple(
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js",
+        preimage_sha256="e4c84f7e3b884533db5a8a6e6b65f34767fb3ade30a2f4213202d99e7ff4d8b6",
+        old=old, new=new, legacy=tuple(legacy),
+    )
+    for old, new, *legacy in (
+        (b"""                                    component.updateArgs(content.arguments);
+                                }
+                            }
+""",
+         b"""                                    const committed = update?.type === "toolcall_end" ||
+                                        (update?.type === "toolcall_delta" && Boolean(update.delta));
+                                    component.updateArgs(content.arguments, committed);
+                                }
+                            }
+                            if (update?.type === "toolcall_end") {
+                                this.pendingTools.get(content.id)?.setCallTiming(this.toolCallTiming(event.message, content.id));
+                            }
+""",
+         b"""                                    component.updateArgs(content.arguments);
+                                }
+                            }
+                            if (update?.type === "toolcall_end") {
+                                this.pendingTools.get(content.id)?.setCallTiming(this.toolCallTiming(event.message, content.id));
+                            }
+"""),
+        (b"                    this.streamingComponent.updateContent(this.streamingMessage, false);\n",
+         b"""                    if (this.streamingMessage.provider === "qwen-r9700") {
+                        for (const [id, component] of this.pendingTools) {
+                            component.setCallTiming(this.toolCallTiming(this.streamingMessage, id));
+                        }
+                    }
+                    this.streamingComponent.updateContent(this.streamingMessage, false);
+"""),
+        (b"""                        this.chatContainer.addChild(component);
+                        if (message.stopReason === "aborted" || message.stopReason === "error") {
+""",
+         b"""                        this.chatContainer.addChild(component);
+                        component.setCallTiming(this.toolCallTiming(message, content.id));
+                        if (message.stopReason === "aborted" || message.stopReason === "error") {
+"""),
+        (b"    /** Extract text content from a user message */\n",
+         b"""    toolCallTiming(message, id) {
+        const toolCalls = message.provider === "qwen-r9700" ? message.qwenResponseMetrics?.toolCalls : undefined;
+        return Array.isArray(toolCalls) ? toolCalls.find((call) => call?.id === id) : undefined;
+    }
+    /** Extract text content from a user message */
+"""),
+    )
 )
 
 
@@ -2031,6 +2888,14 @@ def stable_read(path: Path) -> tuple[bytes, os.stat_result]:
     return data, before
 
 
+def matching_legacy(data: bytes, patch: FilePatch) -> tuple[bytes, ...]:
+    matches = tuple(legacy for legacy in patch.legacy if data.count(legacy) == 1)
+    # A legacy version can extend a prior replacement. The contained variant
+    # comes from the same occurrence, and the full preimage still authenticates it.
+    return tuple(legacy for legacy in matches
+                 if not any(legacy != other and legacy in other for other in matches))
+
+
 def classify(data: bytes, patches: FilePatch | tuple[FilePatch, ...]) -> str:
     if isinstance(patches, FilePatch):
         patches = (patches,)
@@ -2054,12 +2919,12 @@ def classify(data: bytes, patches: FilePatch | tuple[FilePatch, ...]) -> str:
             candidate = candidate.replace(patch.new, patch.old)
             applied += 1
             continue
-        matching_legacy = [legacy for legacy in patch.legacy if candidate.count(legacy) == 1]
-        if new_count == 0 and len(matching_legacy) == 1:
-            candidate = candidate.replace(matching_legacy[0], patch.old)
+        legacy = matching_legacy(candidate, patch)
+        if new_count == 0 and len(legacy) == 1:
+            candidate = candidate.replace(legacy[0], patch.old)
             legacy_applied += 1
             continue
-        if old_count == 1 and new_count == 0 and not matching_legacy:
+        if old_count == 1 and new_count == 0 and not legacy:
             continue
         raise PatchError(f"file differs from both pinned patch states: {patch.relative_path}")
     if sha256(candidate) not in next(iter(preimages)):
@@ -2119,12 +2984,9 @@ def run(root: Path, *, apply: bool) -> None:
             for patch in patches:
                 if patch.new in updated:
                     continue
-                for legacy in patch.legacy:
-                    if legacy in updated:
-                        updated = updated.replace(legacy, patch.new)
-                        break
-                else:
-                    updated = updated.replace(patch.old, patch.new)
+                legacy = matching_legacy(updated, patch)
+                original = legacy[0] if len(legacy) == 1 else patch.old
+                updated = updated.replace(original, patch.new)
             atomic_write(path, updated, details)
             data, _ = stable_read(path)
             if classify(data, patches) != "patched":

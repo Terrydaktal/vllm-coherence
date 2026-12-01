@@ -8,6 +8,11 @@ export const TRANSPORT_ERROR = Symbol.for("qwen-r9700:transport-error:v1");
 export const TRANSPORT_SCHEMA = "urn:qwen-r9700:transport-error:v1";
 const PROVIDER_TIMING = Symbol.for("qwen-r9700:tool-cycle-provider:v1");
 const PREPARE_TIMING = Symbol.for("qwen-r9700:tool-cycle-prepare:v1");
+const TOOL_PREFILL = Symbol.for("qwen-r9700:tool-prefill:v1");
+const GENERATED_BLOCK_TOKENS = Symbol.for("qwen-r9700:generated-block-tokens:v1");
+const TOOL_ARGUMENT_PREVIEWS = Symbol.for("qwen-r9700:tool-argument-previews:v1");
+const MAX_PREVIEW_CHARACTERS = 512;
+const MAX_TOOL_BATCH = 128;
 const idDigest = (value) => createHash("sha256").update(value).digest("hex");
 const MAX_TIMED_ATTEMPTS = 8;
 const CODES = new Set([
@@ -99,6 +104,67 @@ function failedBeforeSend(causes) {
     (cause.code === "ECONNREFUSED" && cause.syscall === "connect"));
 }
 
+function trailingToolCallIds(messages) {
+  if (!Array.isArray(messages) || messages.at(-1)?.role !== "tool") return undefined;
+  const ids = [];
+  for (let i = messages.length - 1; i >= 0 && messages[i]?.role === "tool"; i--) {
+    const id = messages[i].tool_call_id;
+    if (typeof id !== "string" || id.length === 0 || id.length > 512 || ids.length === MAX_TOOL_BATCH) return undefined;
+    ids.push(id);
+  }
+  if (ids.length && new Set(ids).size === ids.length) return Object.freeze(ids.reverse());
+}
+
+function toolPrefillBreakdown(detail, toolCallIds, total) {
+  if (detail?.total_tokens !== total || !Number.isSafeInteger(detail.shared_tokens) ||
+      detail.shared_tokens < 0 || detail.shared_tokens > total ||
+      !Array.isArray(detail.tools) || detail.tools.length !== toolCallIds.length) return;
+
+  const counts = new Map(toolCallIds.map((id) => [id, undefined]));
+  let remaining = total - detail.shared_tokens;
+  for (const entry of detail.tools) {
+    const id = entry?.tool_call_id;
+    if (!counts.has(id) || counts.get(id) !== undefined ||
+        !Number.isSafeInteger(entry.tokens) || entry.tokens < 0 || entry.tokens > remaining) return;
+    counts.set(id, entry.tokens);
+    remaining -= entry.tokens;
+  }
+  if (remaining !== 0) return;
+  return {
+    sharedTokens: detail.shared_tokens,
+    toolTokens: Object.freeze(toolCallIds.map((toolCallId) => Object.freeze({ toolCallId, tokens: counts.get(toolCallId) }))),
+  };
+}
+
+function generatedBlockCounts(blocks, total) {
+  if (!Array.isArray(blocks) || blocks.length > 2 || !Number.isSafeInteger(total) || total < 0) return {};
+  const counts = {};
+  const seen = new Set();
+  let remaining = total;
+  for (const block of blocks) {
+    const { kind, tokens } = block ?? {};
+    if ((kind !== "reasoning" && kind !== "text") || seen.has(kind)) return {};
+    seen.add(kind);
+    if (tokens === null) continue;
+    if (!Number.isSafeInteger(tokens) || tokens <= 0 || tokens > remaining) return {};
+    counts[kind] = tokens;
+    remaining -= tokens;
+  }
+  return counts;
+}
+
+function previewText(value) {
+  if (typeof value !== "string" || value.length > MAX_PREVIEW_CHARACTERS * 2 ||
+      Array.from(value).length > MAX_PREVIEW_CHARACTERS) return undefined;
+  const safe = value.toWellFormed().replace(
+    /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+    (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+  const characters = Array.from(safe);
+  return characters.length <= MAX_PREVIEW_CHARACTERS
+    ? safe : characters.slice(0, MAX_PREVIEW_CHARACTERS - 1).join("") + "…";
+}
+
 export function createTransportDiagnostics({ fetch: customFetch, signal,
   now = () => performance.now(), wall = () => Date.now() } = {}) {
   const started = now();
@@ -106,6 +172,7 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
   const failures = [];
   const toolPreviews = new WeakMap();
   let timing;
+  let toolCallIds;
   return {
     instrumentProvider(output, context) {
       timing = { startedAt: started, points: {}, attempts: [], arguments: {
@@ -118,6 +185,69 @@ export function createTransportDiagnostics({ fetch: customFetch, signal,
       // Payload hooks often spread the object. An enumerable symbol follows
       // that copy while remaining outside JSON and the prompt projection.
       if (timing) Object.defineProperty(payload, PROVIDER_TIMING, { value: timing, enumerable: true });
+    },
+    trackToolPrefill(payload) {
+      // Use the final provider payload, after prompt filtering and extension hooks.
+      toolCallIds = trailingToolCallIds(payload?.messages);
+    },
+    observeToolPrefill(output, chunk) {
+      const id = output.responseId;
+      if (!toolCallIds || typeof id !== "string" || id.length === 0 || id.length > 256 ||
+          chunk.id !== id || !Array.isArray(chunk.choices) ||
+          Object.hasOwn(output, TOOL_PREFILL)) return;
+      const finalUsage = chunk.choices.length === 0;
+      const choice = chunk.choices[0];
+      if (!finalUsage && (chunk.choices.length !== 1 || choice?.index !== 0 ||
+          choice.delta?.role !== "assistant" || choice.finish_reason != null)) return;
+      const input = chunk.usage?.prompt_tokens;
+      const cached = chunk.usage?.prompt_tokens_details?.cached_tokens;
+      // Pi's normalized usage defaults absent cache details to zero. Only
+      // an explicit cache count from the backend proves the split.
+      if (!Number.isSafeInteger(input) || input <= 0 || !Number.isSafeInteger(cached) ||
+          cached < 0 || cached > input) return;
+      const tokens = input - cached;
+      const breakdown = toolPrefillBreakdown(chunk.usage.qwen_tool_prefill, toolCallIds, tokens);
+      // An early role frame is authoritative only with a validated breakdown.
+      // Ordinary streaming usage leaves the existing final-usage fallback open.
+      if (!finalUsage && !breakdown) return;
+      Object.defineProperty(output, TOOL_PREFILL, {
+        value: Object.freeze({ toolCallIds, tokens, ...breakdown }),
+      });
+    },
+    generatedBlockUsageUpdate(output, chunk) {
+      const blocks = chunk.usage?.qwen_generated_blocks;
+      if (blocks === undefined || typeof output.responseId !== "string" || !output.responseId ||
+          chunk.id !== output.responseId || !Array.isArray(chunk.choices) || chunk.choices.length > 1 ||
+          (chunk.choices.length === 1 && chunk.choices[0]?.index !== 0)) return;
+      const counts = generatedBlockCounts(blocks, chunk.usage.completion_tokens);
+      const previous = output[GENERATED_BLOCK_TOKENS];
+      if (previous?.reasoning === counts.reasoning && previous?.text === counts.text) return;
+      const receipt = Object.freeze(counts);
+      Object.defineProperty(output, GENERATED_BLOCK_TOKENS, { value: receipt, configurable: true });
+      return { type: "usage_update", partial: output, [GENERATED_BLOCK_TOKENS]: receipt };
+    },
+    toolArgumentPreviewUpdate(output, chunk, toolsByIndex) {
+      const previews = chunk.usage?.qwen_tool_argument_previews;
+      if (!Array.isArray(previews) || previews.length === 0 || previews.length > MAX_TOOL_BATCH ||
+          typeof output.responseId !== "string" || !output.responseId || chunk.id !== output.responseId ||
+          !Array.isArray(chunk.choices) || chunk.choices.length !== 1 ||
+          chunk.choices[0]?.index !== 0 || chunk.choices[0]?.finish_reason != null) return;
+      const updates = [];
+      const seen = new Set();
+      for (const entry of previews) {
+        const { index, name } = entry ?? {};
+        if (!Number.isSafeInteger(index) || index < 0 || index >= MAX_TOOL_BATCH || seen.has(index)) return;
+        seen.add(index);
+        const block = toolsByIndex.get(index);
+        if (typeof name !== "string" || !name || name !== block?.name ||
+            typeof block.id !== "string" || !block.id) continue;
+        const text = previewText(entry.text);
+        if (text !== undefined) updates.push(Object.freeze({ id: block.id, name, text }));
+      }
+      if (!updates.length) return;
+      // A preview belongs to this event only. It never modifies the tool-call
+      // block, the strict JSON buffer, or the object saved in the transcript.
+      return { type: "usage_update", partial: output, [TOOL_ARGUMENT_PREVIEWS]: Object.freeze(updates) };
     },
     mark(stage) {
       if (timing) timing.points[stage] = milliseconds(now() - started);

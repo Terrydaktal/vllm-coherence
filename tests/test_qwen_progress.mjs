@@ -407,14 +407,15 @@ test("thinking with an unreported token breakdown omits the reasoning segment", 
   assert.equal(f.statuses.at(-1), undefined);
 });
 
-test("a positive provider reasoning count appears once it is reported", (t) => {
+test("the generation spinner shows only the total when the provider sends a reasoning subtotal", (t) => {
   const f = fixture(t);
   f.advance(1000);
   f.update("thinking_delta", 10, "synthetic thinking");
   assert.doesNotMatch(f.working.at(-1), /reasoning count unavailable|\([\d,]+ reasoning\)/);
   f.advance(1000);
   f.update("thinking_delta", 70, "synthetic thinking", 60);
-  assert.match(f.working.at(-1), /70 tok \(60 reasoning\)/);
+  assert.match(f.working.at(-1), /Qwen reasoning: 70 tok • 60.0 t\/s/);
+  assert.doesNotMatch(f.working.at(-1), /\([\d,]+ reasoning\)/);
   f.end(70);
   assert.equal(f.statuses.at(-1), undefined);
 });

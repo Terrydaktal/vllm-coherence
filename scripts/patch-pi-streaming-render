@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install and verify Pi 0.84.2's incremental Markdown and main-screen renderer."""
+"""Install and verify the patched Pi 0.84.2 renderers."""
 
 import argparse
 import hashlib
@@ -14,11 +14,13 @@ from pi_streaming_screen_patch import (
     patch_mosh_grow,
     patch_mosh_keyboard,
     patch_tui,
+    replace,
 )
 
 
 HERE = Path(__file__).resolve().parent
 DIST = "node_modules/@earendil-works/pi-tui/dist"
+CODING_DIST = "node_modules/@earendil-works/pi-coding-agent/dist"
 PATCHES = {
     "components/markdown.js": (
         "bbffe68aa6bb6968e9eca2681e19b0ea7787fff8124ef996fae282a4c2201465",
@@ -49,6 +51,746 @@ MODULES = {
     "components/pi-streaming-markdown.mjs": "pi-streaming-markdown.mjs",
     "pi-streaming-screen.mjs": "pi-streaming-screen.mjs",
 }
+
+
+def patch_tool_execution(data):
+    changes = (
+        (
+            b'Image, Spacer, Text } from "@earendil-works/pi-tui";',
+            b'Image, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";\n'
+            b'import { estimateTokens } from "../../../core/compaction/compaction.js";',
+        ),
+        (
+            b"    executionStarted = false;\n",
+            b"    executionStarted = false;\n    executionStartedAt;\n    completionTiming;\n",
+        ),
+        (
+            b"            executionStarted: this.executionStarted,\n",
+            b"            executionStarted: this.executionStarted,\n"
+            b"            completionTiming: this.completionTiming,\n",
+        ),
+        (
+            b"    markExecutionStarted() {\n",
+            b"    markExecutionStarted() {\n        this.executionStartedAt ??= performance.now();\n",
+        ),
+        (
+            b"        this.isPartial = isPartial;\n",
+            b"""        this.isPartial = isPartial;
+        if (!isPartial && this.executionStartedAt !== undefined && !this.completionTiming) {
+            const seconds = ((performance.now() - this.executionStartedAt) / 1000).toFixed(1);
+            // This is the final result after extension transformations, independent of the preview.
+            const tokens = estimateTokens({ role: "toolResult", content: result.content ?? [] });
+            this.completionTiming = `Took ${seconds}s (~${tokens.toLocaleString("en-GB")} tok)`;
+        }
+""",
+        ),
+        (
+            b"        return super.render(width);\n",
+            b"        return this.withCompletionTiming(super.render(width), width);\n",
+        ),
+        (
+            b"            return lines;\n",
+            b"            return this.withCompletionTiming(lines, width);\n",
+        ),
+        (
+            b"    updateDisplay() {\n",
+            b"""    withCompletionTiming(lines, width) {
+        if (this.completionTiming) {
+            lines.push("", truncateToWidth(theme.fg("muted", this.completionTiming), width));
+        }
+        return lines;
+    }
+    updateDisplay() {
+""",
+        ),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return upgrade_tool_execution(data)
+
+
+def upgrade_tool_execution(data):
+    changes = (
+        (
+            b'Image, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";',
+            b'Image, Spacer, Text } from "@earendil-works/pi-tui";',
+        ),
+        (
+            b"        if (!isPartial && this.executionStartedAt !== undefined && !this.completionTiming) {\n"
+            b"            const seconds = ((performance.now() - this.executionStartedAt) / 1000).toFixed(1);\n",
+            b"""        const savedElapsedMs = result.qwenToolElapsedMs;
+        const elapsedMs = Number.isFinite(savedElapsedMs) && savedElapsedMs >= 0
+            ? savedElapsedMs
+            : this.executionStartedAt === undefined ? undefined : performance.now() - this.executionStartedAt;
+        if (!isPartial && elapsedMs !== undefined && !this.completionTiming) {
+            const seconds = (elapsedMs / 1000).toFixed(1);
+""",
+        ),
+        (
+            b"            return this.withCompletionTiming(lines, width);\n",
+            b"            return lines;\n",
+        ),
+        (
+            b"""        return this.withCompletionTiming(super.render(width), width);
+    }
+    withCompletionTiming(lines, width) {
+        if (this.completionTiming) {
+            lines.push("", truncateToWidth(theme.fg("muted", this.completionTiming), width));
+        }
+        return lines;
+    }
+""",
+            b"""        return super.render(width);
+    }
+""",
+        ),
+        (
+            b"""        }
+        else {
+            this.contentText.setCustomBgFn(bgFn);
+            this.contentText.setText(this.formatToolExecution());
+""",
+            b"""            if (this.completionTiming) {
+                renderContainer.addChild(new Text("\\n" + theme.fg("muted", this.completionTiming), 0, 0));
+                hasContent = true;
+            }
+        }
+        else {
+            this.contentText.setCustomBgFn(bgFn);
+            const timing = this.completionTiming ? "\\n\\n" + theme.fg("muted", this.completionTiming) : "";
+            this.contentText.setText(this.formatToolExecution() + timing);
+""",
+        ),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return upgrade_tool_prefill(data)
+
+
+def upgrade_tool_prefill(data):
+    changes = (
+        (
+            b"    completionTiming;\n",
+            b"    completionTiming;\n    completionSeconds;\n    prefilledTokens;\n    prefilledBatchSize;\n",
+        ),
+        (
+            b"""        if (!isPartial && elapsedMs !== undefined && !this.completionTiming) {
+            const seconds = (elapsedMs / 1000).toFixed(1);
+            // This is the final result after extension transformations, independent of the preview.
+            const tokens = estimateTokens({ role: "toolResult", content: result.content ?? [] });
+            this.completionTiming = `Took ${seconds}s (~${tokens.toLocaleString("en-GB")} tok)`;
+        }
+""",
+            b"""        if (!isPartial && elapsedMs !== undefined && this.completionSeconds === undefined) {
+            this.completionSeconds = (elapsedMs / 1000).toFixed(1);
+            // This estimate is replaced only by the next request's observed prefill receipt.
+            const tokens = estimateTokens({ role: "toolResult", content: result.content ?? [] });
+            this.completionTiming = this.prefilledTokens === undefined
+                ? `Took ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`
+                : this.prefilledCompletionTiming();
+        }
+""",
+        ),
+        (
+            b"    maybeConvertImagesForKitty() {\n",
+            b"""    setPrefilledTokens(tokens, batchSize = 1) {
+        if (!Number.isSafeInteger(tokens) || tokens < 0 || !Number.isSafeInteger(batchSize) || batchSize < 1) {
+            return false;
+        }
+        if (this.prefilledTokens === tokens && this.prefilledBatchSize === batchSize) {
+            return false;
+        }
+        this.prefilledTokens = tokens;
+        this.prefilledBatchSize = batchSize;
+        this.completionTiming = this.prefilledCompletionTiming();
+        this.invalidate();
+        this.ui.requestRender();
+        return true;
+    }
+    prefilledCompletionTiming() {
+        const detail = `${this.prefilledTokens.toLocaleString("en-GB")} tok prefilled${this.prefilledBatchSize > 1 ? " for batch" : ""}`;
+        return this.completionSeconds === undefined ? detail : `Took ${this.completionSeconds}s (${detail})`;
+    }
+    maybeConvertImagesForKitty() {
+""",
+        ),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return upgrade_tool_prefill_breakdown(data)
+
+
+def upgrade_tool_prefill_breakdown(data):
+    changes = (
+        (b"    prefilledBatchSize;\n", b"    prefilledBatchSize;\n    sharedPrefilledTokens;\n"),
+        (b"    setPrefilledTokens(tokens, batchSize = 1) {",
+         b"    setPrefilledTokens(tokens, batchSize = 1, sharedTokens) {"),
+        (b"|| batchSize < 1) {",
+         b"""|| batchSize < 1 ||
+            (sharedTokens !== undefined && (batchSize !== 1 || !Number.isSafeInteger(sharedTokens) || sharedTokens < 0))) {"""),
+        (b"this.prefilledBatchSize === batchSize) {",
+         b"this.prefilledBatchSize === batchSize && this.sharedPrefilledTokens === sharedTokens) {"),
+        (b"        this.prefilledBatchSize = batchSize;\n",
+         b"        this.prefilledBatchSize = batchSize;\n        this.sharedPrefilledTokens = sharedTokens;\n"),
+        (b'        const detail = `${this.prefilledTokens.toLocaleString("en-GB")} tok prefilled${this.prefilledBatchSize > 1 ? " for batch" : ""}`;',
+         b"""        const shared = this.sharedPrefilledTokens === undefined ? "" : ` + ${this.sharedPrefilledTokens.toLocaleString("en-GB")} shared tok`;
+        const detail = `${this.prefilledTokens.toLocaleString("en-GB")} tok prefilled${this.prefilledBatchSize > 1 ? " for batch" : ""}${shared}`;"""),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return show_total_prefilled_tokens(data)
+
+
+def show_total_prefilled_tokens(data):
+    changes = (
+        (b"""        const shared = this.sharedPrefilledTokens === undefined ? "" : ` + ${this.sharedPrefilledTokens.toLocaleString("en-GB")} shared tok`;
+        const detail = `${this.prefilledTokens.toLocaleString("en-GB")} tok prefilled${this.prefilledBatchSize > 1 ? " for batch" : ""}${shared}`;""",
+         b"""        const total = this.prefilledTokens + (this.sharedPrefilledTokens ?? 0);
+        const detail = `${total.toLocaleString("en-GB")} tok prefilled${this.prefilledBatchSize > 1 ? " for batch" : ""}`;"""),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return show_streamed_tool_arguments(data)
+
+
+def show_streamed_tool_arguments(data):
+    changes = (
+        (b"const FALLBACK_PREVIEW_LINES = 10;\n",
+         b"const FALLBACK_PREVIEW_LINES = 10;\nconst FALLBACK_ARGUMENT_PREVIEW_CHARS = 512;\n"),
+        (b"""    createCallFallback() {
+        return new Text(theme.fg("toolTitle", theme.bold(this.toolName)), 0, 0);
+    }
+""",
+         br"""    createCallFallback() {
+        const title = theme.fg("toolTitle", theme.bold(this.toolName));
+        const expanded = this.expanded && (this.argsComplete || !this.isPartial);
+        const args = JSON.stringify(this.args, null, expanded ? 2 : undefined);
+        if (!args || args === "{}") {
+            return new Text(title, 0, 0);
+        }
+        const clipped = !expanded && args.length > FALLBACK_ARGUMENT_PREVIEW_CHARS;
+        const preview = clipped ? args.slice(0, FALLBACK_ARGUMENT_PREVIEW_CHARS).toWellFormed() : args;
+        // JSON.stringify already escapes C0 controls. Escape C1 and directional controls as well.
+        const safe = preview.replace(/[\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+            (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+        const more = clipped ? `\u2026${this.expanded ? "" : ` (${keyHint("app.tools.expand", "to expand")})`}` : "";
+        return new Text(`${title}\n${theme.fg("text", safe + more)}`, 0, 0);
+    }
+"""),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return space_tool_call_and_result(data)
+
+
+def space_tool_call_and_result(data):
+    changes = (
+        (b"        return new Text(text, 0, 0);\n",
+         b'        return new Text("\\n" + text, 0, 0);\n'),
+        (br"            text += `\n${output}`;", br"            text += `\n\n${output}`;"),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return compact_tool_spacing(data)
+
+
+def compact_tool_spacing(data):
+    changes = (
+        (b"        this.addChild(new Spacer(1));\n",
+         b"        if (!options.compactSpacing) this.addChild(new Spacer(1));\n"),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return label_tool_timing(data)
+
+
+def label_tool_timing(data):
+    changes = (
+        (b'? `Took ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`',
+         b'? `Tool ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`'),
+        (b'undefined ? detail : `Took ${this.completionSeconds}s (${detail})`',
+         b'undefined ? detail : `Tool ${this.completionSeconds}s (${detail})`'),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return show_tool_call_timing(data)
+
+
+def show_tool_call_timing(data):
+    changes = (
+        (b"    completionTiming;\n", b"    callTiming;\n    completionTiming;\n"),
+        (b"    setArgsComplete() {\n",
+         b"""    setCallTiming(timing) {
+        let label;
+        if (timing !== undefined) {
+            const { elapsedMs, tokens } = timing ?? {};
+            if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || !Number.isSafeInteger(tokens) || tokens < 0) return;
+            label = `Tool Call ${(elapsedMs / 1000).toFixed(1)}s (~${tokens.toLocaleString("en-GB")} tok)`;
+        }
+        if (this.callTiming === label) return;
+        this.callTiming = label;
+        this.updateDisplay();
+        this.ui.requestRender();
+    }
+    setArgsComplete() {
+"""),
+        (b"""            if (this.result) {
+                const resultRenderer = this.getResultRenderer();
+""",
+         b'''            if (this.callTiming) {
+                renderContainer.addChild(new Text("\\n" + theme.fg("muted", this.callTiming), 0, 0));
+            }
+            if (this.result) {
+                const resultRenderer = this.getResultRenderer();
+'''),
+        (b"        const output = this.getTextOutput();\n        if (output) {\n",
+         b'''        if (this.callTiming) {
+            text += "\\n\\n" + theme.fg("muted", this.callTiming);
+        }
+        const output = this.getTextOutput();
+        if (output) {
+'''),
+        (b'? `Tool ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`',
+         b'? `Tool Result ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`'),
+        (b'        return this.completionSeconds === undefined ? detail : `Tool ${this.completionSeconds}s (${detail})`;\n',
+         b'''        const duration = this.completionSeconds === undefined ? "" : ` ${this.completionSeconds}s`;
+        return `Tool Result${duration} (${detail})`;
+'''),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return shade_tool_result(data)
+
+
+def shade_tool_result(data):
+    changes = (
+        (b"export class ToolExecutionComponent extends Container {\n    contentBox;\n    contentText;\n",
+         br'''let previousToolSuccessBg;
+let toolResultColor;
+function toolResultBackground(text) {
+    const source = theme.getBgAnsi("toolSuccessBg");
+    if (source !== previousToolSuccessBg) {
+        previousToolSuccessBg = source;
+        toolResultColor = source;
+        const rgb = /^\x1b\[48;2;(\d+);(\d+);(\d+)m$/.exec(source);
+        if (rgb) {
+            const [r, g, b] = rgb.slice(1).map(Number);
+            const target = 0.2126 * r + 0.7152 * g + 0.0722 * b >= 128 ? 255 : 0;
+            const tint = (channel) => Math.round(channel + (target - channel) * 0.14);
+            toolResultColor = `\x1b[48;2;${tint(r)};${tint(g)};${tint(b)}m`;
+        } else {
+            const indexed = /^\x1b\[48;5;(\d+)m$/.exec(source);
+            const index = indexed ? Number(indexed[1]) : 0;
+            if (index > 232 && index < 255) {
+                toolResultColor = `\x1b[48;5;${index < 244 ? index - 1 : index + 1}m`;
+            }
+        }
+    }
+    return `${toolResultColor}${text}\x1b[49m`;
+}
+export class ToolExecutionComponent extends Container {
+    contentBox;
+    resultBox;
+'''),
+        (b'''        // Always create all shell variants. contentBox is used for default renderer-based composition.
+        // selfRenderContainer is used when the tool renders its own framing.
+        // contentText is reserved for generic fallback rendering when no tool definition exists.
+        this.contentBox = new Box(1, 1, (text) => theme.bg("toolPendingBg", text));
+        this.contentText = new Text("", 1, 1, (text) => theme.bg("toolPendingBg", text));
+        this.selfRenderContainer = new Container();
+        if (this.hasRendererDefinition()) {
+            this.addChild(this.getRenderShell() === "self" ? this.selfRenderContainer : this.contentBox);
+        }
+        else {
+            this.addChild(this.contentText);
+        }
+''',
+         b'''        this.contentBox = new Box(1, 1);
+        this.resultBox = new Box(1, 1);
+        this.selfRenderContainer = new Container();
+        if (this.getRenderShell() === "self") {
+            this.addChild(this.selfRenderContainer);
+        } else {
+            this.addChild({
+                render: (width) => this.renderSections(width),
+                invalidate: () => {
+                    this.contentBox.invalidate();
+                    this.resultBox.invalidate();
+                },
+            });
+        }
+'''),
+        (b"    getCallRenderer() {\n",
+         b'''    renderSections(width) {
+        const call = this.contentBox.render(width);
+        const result = this.resultBox.render(width);
+        if (call.length === 0) return result;
+        if (result.length === 0) return call;
+        // The join uses the result renderer's separator and omits the two outer pads.
+        const rows = call.slice(0, -1);
+        for (let index = 1; index < result.length; index++) rows.push(result[index]);
+        return rows;
+    }
+    getCallRenderer() {
+'''),
+        (b'''        if (!output) {
+            return undefined;
+        }
+        const lines = output.split("\\n");
+''',
+         b'''        if (!output) {
+            return undefined;
+        }
+        if (!this.hasRendererDefinition()) return new Text("\\n" + output, 0, 0);
+        const lines = output.split("\\n");
+'''),
+        (b"        let hasContent = false;\n        this.hideComponent = false;\n",
+         b"        this.hideComponent = false;\n"),
+        (b'''        if (this.hasRendererDefinition()) {
+            const renderContainer = this.getRenderShell() === "self" ? this.selfRenderContainer : this.contentBox;
+            if (renderContainer instanceof Box) {
+                renderContainer.setBgFn(bgFn);
+            }
+            renderContainer.clear();
+            const callRenderer = this.getCallRenderer();
+            if (!callRenderer) {
+                renderContainer.addChild(this.createCallFallback());
+                hasContent = true;
+            }
+            else {
+                try {
+                    const component = callRenderer(this.args, theme, this.getRenderContext(this.callRendererComponent));
+                    this.callRendererComponent = component;
+                    renderContainer.addChild(component);
+                    hasContent = true;
+                }
+                catch {
+                    this.callRendererComponent = undefined;
+                    renderContainer.addChild(this.createCallFallback());
+                    hasContent = true;
+                }
+            }
+            if (this.callTiming) {
+                renderContainer.addChild(new Text("\\n" + theme.fg("muted", this.callTiming), 0, 0));
+            }
+            if (this.result) {
+                const resultRenderer = this.getResultRenderer();
+                if (!resultRenderer) {
+                    const component = this.createResultFallback();
+                    if (component) {
+                        renderContainer.addChild(component);
+                        hasContent = true;
+                    }
+                }
+                else {
+                    try {
+                        const component = resultRenderer({ content: this.result.content, details: this.result.details }, { expanded: this.expanded, isPartial: this.isPartial }, theme, this.getRenderContext(this.resultRendererComponent));
+                        this.resultRendererComponent = component;
+                        renderContainer.addChild(component);
+                        hasContent = true;
+                    }
+                    catch {
+                        this.resultRendererComponent = undefined;
+                        const component = this.createResultFallback();
+                        if (component) {
+                            renderContainer.addChild(component);
+                            hasContent = true;
+                        }
+                    }
+                }
+            }
+            if (this.completionTiming) {
+                renderContainer.addChild(new Text("\\n" + theme.fg("muted", this.completionTiming), 0, 0));
+                hasContent = true;
+            }
+        }
+        else {
+            this.contentText.setCustomBgFn(bgFn);
+            const timing = this.completionTiming ? "\\n\\n" + theme.fg("muted", this.completionTiming) : "";
+            this.contentText.setText(this.formatToolExecution() + timing);
+            hasContent = true;
+        }
+''',
+         b'''        const selfRendered = this.getRenderShell() === "self";
+        const callContainer = selfRendered ? this.selfRenderContainer : this.contentBox;
+        const resultContainer = selfRendered ? this.selfRenderContainer : this.resultBox;
+        callContainer.clear();
+        if (!selfRendered) {
+            this.contentBox.setBgFn(bgFn);
+            this.resultBox.clear();
+            this.resultBox.setBgFn(!this.isPartial && !this.result?.isError ? toolResultBackground : bgFn);
+        }
+        const callRenderer = this.getCallRenderer();
+        if (!this.hasRendererDefinition()) {
+            callContainer.addChild(new Text(this.formatToolCall(), 0, 0));
+        } else if (!callRenderer) {
+            callContainer.addChild(this.createCallFallback());
+        } else {
+            try {
+                const component = callRenderer(this.args, theme, this.getRenderContext(this.callRendererComponent));
+                this.callRendererComponent = component;
+                callContainer.addChild(component);
+            } catch {
+                this.callRendererComponent = undefined;
+                callContainer.addChild(this.createCallFallback());
+            }
+        }
+        if (this.callTiming) {
+            callContainer.addChild(new Text("\\n" + theme.fg("muted", this.callTiming), 0, 0));
+        }
+        if (this.result) {
+            const resultRenderer = this.getResultRenderer();
+            let component;
+            if (resultRenderer) {
+                try {
+                    component = resultRenderer({ content: this.result.content, details: this.result.details }, { expanded: this.expanded, isPartial: this.isPartial }, theme, this.getRenderContext(this.resultRendererComponent));
+                    this.resultRendererComponent = component;
+                } catch {
+                    this.resultRendererComponent = undefined;
+                }
+            }
+            component ??= this.createResultFallback();
+            if (component) resultContainer.addChild(component);
+        }
+        if (this.completionTiming) {
+            resultContainer.addChild(new Text("\\n" + theme.fg("muted", this.completionTiming), 0, 0));
+        }
+'''),
+        (b'''        if (this.hasRendererDefinition() && !hasContent && this.imageComponents.length === 0) {
+            this.hideComponent = true;
+        }
+    }
+    getTextOutput() {
+''',
+         b'''    }
+    getTextOutput() {
+'''),
+        (b'''    formatToolExecution() {
+        let text = theme.fg("toolTitle", theme.bold(this.toolName));
+        const content = JSON.stringify(this.args, null, 2);
+        if (content) {
+            text += `\\n\\n${content}`;
+        }
+        if (this.callTiming) {
+            text += "\\n\\n" + theme.fg("muted", this.callTiming);
+        }
+        const output = this.getTextOutput();
+        if (output) {
+            text += `\\n\\n${output}`;
+        }
+        return text;
+    }
+''',
+         b'''    formatToolCall() {
+        const title = theme.fg("toolTitle", theme.bold(this.toolName));
+        const content = JSON.stringify(this.args, null, 2);
+        return content ? `${title}\\n\\n${content}` : title;
+    }
+'''),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return pad_tool_call_timing(data)
+
+
+def pad_tool_call_timing(data):
+    changes = (
+        (b"""        if (this.result) {
+            const resultRenderer = this.getResultRenderer();
+            let component;
+""",
+         b"""        let component;
+        if (this.result) {
+            const resultRenderer = this.getResultRenderer();
+"""),
+        (b"""            component ??= this.createResultFallback();
+            if (component) resultContainer.addChild(component);
+        }
+""",
+         b"""            component ??= this.createResultFallback();
+        }
+        if (this.callTiming && (component || this.completionTiming)) {
+            resultContainer.addChild(new Spacer(1));
+        }
+        if (component) resultContainer.addChild(component);
+"""),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return paint_tool_call_padding(data)
+
+
+def paint_tool_call_padding(data):
+    changes = (
+        (b"""        // The join uses the result renderer's separator and omits the two outer pads.
+        const rows = call.slice(0, -1);
+        for (let index = 1; index < result.length; index++) rows.push(result[index]);
+""",
+         br"""        const rows = call.slice(0, -1);
+        const callPadding = call.at(-1);
+        // Keep the inter-section gap with the call. The result tint starts at its content.
+        let index = 1;
+        while (index < result.length - 1 && !result[index].replace(/\x1b\[[\d;:]*m/g, "").trim()) {
+            rows.push(callPadding);
+            index++;
+        }
+        for (; index < result.length; index++) rows.push(result[index]);
+"""),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return center_tool_section_gap(data)
+
+
+def center_tool_section_gap(data):
+    changes = (
+        (br"""        // Keep the inter-section gap with the call. The result tint starts at its content.
+        let index = 1;
+        while (index < result.length - 1 && !result[index].replace(/\x1b\[[\d;:]*m/g, "").trim()) {
+            rows.push(callPadding);
+            index++;
+        }
+        for (; index < result.length; index++) rows.push(result[index]);
+""",
+         br"""        // Split the blank rows evenly between the call and result backgrounds.
+        let firstContent = 1;
+        while (firstContent < result.length - 1 && !result[firstContent].replace(/\x1b\[[\d;:]*m/g, "").trim()) {
+            firstContent++;
+        }
+        const boundary = 1 + Math.floor((firstContent - 1) / 2);
+        for (let index = 1; index < result.length; index++) {
+            rows.push(index < boundary ? callPadding : result[index]);
+        }
+"""),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return display_buffered_tool_arguments(data)
+
+
+def display_buffered_tool_arguments(data):
+    changes = (
+        (b"    args;\n", b"    args;\n    argumentPreview;\n"),
+        (b"""    updateArgs(args) {
+        this.args = args;
+        this.updateDisplay();
+    }
+""",
+         b"""    updateArgs(args, committed = false) {
+        this.args = args;
+        if (committed) this.argumentPreview = undefined;
+        this.updateDisplay();
+    }
+    setArgumentPreview(text) {
+        if (this.argsComplete || !this.isPartial || this.executionStarted) return;
+        const preview = text || undefined;
+        if (this.argumentPreview === preview) return;
+        this.argumentPreview = preview;
+        this.updateDisplay();
+    }
+"""),
+        (b"    setArgsComplete() {\n        this.argsComplete = true;\n",
+         b"    setArgsComplete() {\n        this.argumentPreview = undefined;\n        this.argsComplete = true;\n"),
+        (b"    updateResult(result, isPartial = false) {\n        this.result = result;\n",
+         b"    updateResult(result, isPartial = false) {\n        this.argumentPreview = undefined;\n        this.result = result;\n"),
+        (b"""        const callRenderer = this.getCallRenderer();
+        if (!this.hasRendererDefinition()) {
+""",
+         b"""        const callRenderer = this.getCallRenderer();
+        if (this.argumentPreview && this.isPartial && !this.argsComplete && !this.executionStarted) {
+            const title = theme.fg("toolTitle", theme.bold(this.toolName));
+            const preview = theme.fg("muted", "Preview ") + theme.fg("text", this.argumentPreview);
+            callContainer.addChild(new Text(title + "\\n" + preview, 0, 0));
+        } else if (!this.hasRendererDefinition()) {
+"""),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return separate_tool_timing_fields(data)
+
+
+def separate_tool_timing_fields(data):
+    changes = (
+        (b'`Tool Call ${(elapsedMs / 1000).toFixed(1)}s (~${tokens.toLocaleString("en-GB")} tok)`',
+         b'`Tool Call ${(elapsedMs / 1000).toFixed(1)}s \xc2\xb7 ~${tokens.toLocaleString("en-GB")} tok`'),
+        (b'`Tool Result ${this.completionSeconds}s (~${tokens.toLocaleString("en-GB")} tok)`',
+         b'`Tool Result ${this.completionSeconds}s \xc2\xb7 ~${tokens.toLocaleString("en-GB")} tok`'),
+        (b'''        const duration = this.completionSeconds === undefined ? "" : ` ${this.completionSeconds}s`;
+        return `Tool Result${duration} (${detail})`;
+''',
+         b'''        const duration = this.completionSeconds === undefined ? "" : `${this.completionSeconds}s \xc2\xb7 `;
+        return `Tool Result ${duration}${detail}`;
+'''),
+    )
+    for old, new in changes:
+        data = replace(data, old, new)
+    return data
+
+
+def patch_bash_result(data):
+    return replace(
+        data,
+        b"            rebuildBashResultRenderComponent(component, result, options, context.showImages, state.startedAt, state.endedAt);",
+        b"""            const startedAt = options.isPartial || !context.completionTiming ? state.startedAt : undefined;
+            rebuildBashResultRenderComponent(component, result, options, context.showImages, startedAt, state.endedAt);""",
+    )
+
+
+TOOL_PATCHES = {
+    "modes/interactive/components/tool-execution.js": (
+        "032aafe9eecfb218dc140a96e565035ab81281d2a16f39658086d6cbbe0ec4a4",
+        "26f1ff2280a94297a289f3594519189d86788d744779e917ba8542045c041a69",
+        patch_tool_execution,
+    ),
+    "core/tools/bash.js": (
+        "05f9650819d446fd3accf69552d620385786e51e50b5a0343ebdf817b62bf534",
+        "2663e22a656e0b37884cfbed682a98416a48cdd15277b6b2297ac14f51251567",
+        patch_bash_result,
+    ),
+}
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "e94a1272e473e352792159cf387e8a5b2b7a281fa4f509523f4bc9941619e976")] = upgrade_tool_execution
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "f0c6e68a619352d1b44d970260e6890e2635aec9d838ac7efb9c9b0b1da79d65")] = upgrade_tool_prefill
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "fd3bedb595c5533dcb97d14173ba0f285868d1a37e3a3645b9dee1ba8c2e0161")] = upgrade_tool_prefill_breakdown
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "103de43de5be0189218f5c76c84f102c43cb567535279b4aa3cfef179e469f62")] = show_total_prefilled_tokens
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "358d689acd9ee6e32f6d86a8987783a498efaa898e697bd4399f47f095ec9ad0")] = show_streamed_tool_arguments
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "7f6a9ad3694d325895a3a537e1cd3e85e43555f8c0f6da8c7e26b00ff64881c8")] = space_tool_call_and_result
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "18e1c2df6798aa5342649397699398a9d9cc62f18997ea48ac1d42d31229b37f")] = compact_tool_spacing
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "1951f4d09cfa38ac5fb3bc7887de81ce2889ac51cf83e4ef0be521f752d9b58a")] = label_tool_timing
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "a9ed62a477a2bb88aaa7b98d5f489f3621dd9c66aa25c54a5cf331f389f051a0")] = show_tool_call_timing
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "07887c6c0b99c1b951793a67c5f61a59bb14e8669901ab0920ff7ae7e87eabaa")] = shade_tool_result
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "e8521bc2f7299b7a306ce97f8d5bcf68a030682aaa99214861579c65298aef62")] = pad_tool_call_timing
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "c1ce09cdd851e3e69837ba308d0d64817ab46224569cc7c23b26f9a8070a9bba")] = paint_tool_call_padding
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "eaee61aecdddd442c6d3d5066f55a0c52b4a642ba3f619965f6feef7dc130e8c")] = center_tool_section_gap
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "21203806be55bdf0130e00b705a678589215325bec303be0dc999b0a2eedcb9e")] = display_buffered_tool_arguments
+
+UPGRADES[("modes/interactive/components/tool-execution.js",
+          "08e5e6806a2e2b36ca67efe0ed5a6fc8ba1d20a9c610da575fe8574a5279cf69")] = separate_tool_timing_fields
 
 
 def owned_directory(path):
@@ -93,10 +835,12 @@ def run(runtime, *, apply):
     if not runtime.is_absolute():
         raise ValueError("runtime root must be absolute")
     owned_directory(runtime)
-    dist = (runtime / DIST).resolve(strict=True)
-    if not dist.is_relative_to(runtime.resolve(strict=True)):
-        raise ValueError("Pi TUI package resolves outside the runtime")
-    owned_directory(dist)
+    runtime_root = runtime.resolve(strict=True)
+    dist, coding_dist = ((runtime / relative).resolve(strict=True) for relative in (DIST, CODING_DIST))
+    for package in (dist, coding_dist):
+        if not package.is_relative_to(runtime_root):
+            raise ValueError(f"Pi package resolves outside the runtime: {package}")
+        owned_directory(package)
     owned_directory(dist / "components")
     updates = []
     for relative, source in MODULES.items():
@@ -108,22 +852,26 @@ def run(runtime, *, apply):
             existing, mode = None, 0o644
         if existing != data:
             updates.append((path, data, mode))
-    for relative, (preimage, postimage, transform) in PATCHES.items():
-        path = dist / relative
-        data, mode = stable_file(path)
-        digest = hashlib.sha256(data).hexdigest()
-        if digest == postimage:
-            continue
-        if digest != preimage:
-            transform = UPGRADES.get((relative, digest))
-            if transform is None:
-                raise ValueError(f"file differs from pinned Pi TUI ABI: {path}")
-        updated = transform(data)
-        if hashlib.sha256(updated).hexdigest() != postimage:
-            raise ValueError(f"unexpected renderer postimage: {path}")
-        updates.append((path, updated, mode))
+    for package, patches in ((dist, PATCHES), (coding_dist, TOOL_PATCHES)):
+        for relative, (preimage, postimage, transform) in patches.items():
+            path = package / relative
+            if path.parent.resolve(strict=True) != path.parent:
+                raise ValueError(f"renderer parent contains a symlink: {path.parent}")
+            owned_directory(path.parent)
+            data, mode = stable_file(path)
+            digest = hashlib.sha256(data).hexdigest()
+            if digest == postimage:
+                continue
+            if digest != preimage:
+                transform = UPGRADES.get((relative, digest))
+                if transform is None:
+                    raise ValueError(f"file differs from pinned Pi renderer ABI: {path}")
+            updated = transform(data)
+            if hashlib.sha256(updated).hexdigest() != postimage:
+                raise ValueError(f"unexpected renderer postimage: {path}")
+            updates.append((path, updated, mode))
     if updates and not apply:
-        raise ValueError(f"streaming renderer patch is absent or incomplete: {updates[0][0]}")
+        raise ValueError(f"renderer patch is absent or incomplete: {updates[0][0]}")
     for path, data, mode in updates:
         atomic_write(path, data, mode)
         if stable_file(path)[0] != data:

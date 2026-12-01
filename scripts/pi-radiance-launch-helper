@@ -650,6 +650,7 @@ prepare_local() {
 		--no-extensions
 		--exclude-tools 'read,bash,edit,write,grep,find,ls'
 		--extension "$progress_extension"
+		--extension "$project_root/integrations/pi/qwen-response-metrics.mjs"
 		--extension "$running_build_extension"
 		--extension "$project_root/integrations/pi/qwen-client-commands.mjs"
 		--extension "$gpu_temperature_extension"

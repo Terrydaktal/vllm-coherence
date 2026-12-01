@@ -89,17 +89,6 @@ function reportedOutputTokens(update) {
 	return Number.isSafeInteger(output) && output >= 0 ? output : undefined;
 }
 
-function reportedReasoningTokens(update) {
-	const message =
-		update?.type === "done"
-			? update.message
-			: update?.type === "error"
-				? update.error
-				: update?.partial;
-	const reasoning = message?.usage?.reasoning;
-	return Number.isSafeInteger(reasoning) && reasoning >= 0 ? reasoning : undefined;
-}
-
 export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(), cycleTiming = createToolCycleTiming({
 	registeredToolNames: () => (pi.getAllTools?.() ?? []).map((tool) => tool.name),
 }) } = {}) {
@@ -109,7 +98,6 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 	let contextTokens;
 	let phase = "preparing request";
 	let exactOutputTokens;
-	let exactReasoningTokens;
 	let firstDataOutputTokens;
 	let finishedAt = 0;
 	let lastOutputAt = 0;
@@ -479,18 +467,12 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		return Math.max(0, exactOutputTokens - tokensAtStart) / seconds;
 	}
 
-	function observeOutput(outputTokens, reasoningTokens, hasDelta = false, now = monotonicNow()) {
+	function observeOutput(outputTokens, hasDelta = false, now = monotonicNow()) {
 		const advanced = outputTokens !== undefined && outputTokens > (exactOutputTokens ?? 0);
-		const reasoningAdvanced = reasoningTokens !== undefined && reasoningTokens > (exactReasoningTokens ?? 0);
 		if (outputTokens !== undefined && (exactOutputTokens === undefined || outputTokens >= exactOutputTokens)) {
 			exactOutputTokens = outputTokens;
 		}
-		if (reasoningTokens !== undefined && (exactReasoningTokens === undefined || reasoningTokens >= exactReasoningTokens)) {
-			exactReasoningTokens = reasoningTokens;
-		}
-		// A late reasoning breakdown of an unchanged total is accounting, not
-		// evidence of more output. Use it only while total usage is unavailable.
-		const active = advanced || hasDelta || (exactOutputTokens === undefined && reasoningAdvanced);
+		const active = advanced || hasDelta;
 		if (active) {
 			// Streamed output proves that this chat is running even if the shared
 			// scheduler sample has not yet published the hand-back transition.
@@ -538,14 +520,10 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 			const idle = now - lastOutputAt >= OUTPUT_IDLE_MS;
 			const rate = postFirstRate();
 			const recentRate = rollingRate(now);
-			const reasoning =
-				exactReasoningTokens > 0
-					? ` (${exactReasoningTokens.toLocaleString("en-US")} reasoning)`
-					: "";
 			const output =
 				exactOutputTokens === undefined
 					? "exact tokens pending"
-					: `${exactOutputTokens.toLocaleString("en-US")} tok${reasoning}`;
+					: `${exactOutputTokens.toLocaleString("en-US")} tok`;
 			const blocked = idle || schedulerStateSince > lastOutputAt ? blockedStatus(schedulerState, false) : undefined;
 			const idleSeconds = Math.floor((now - lastOutputAt) / 1000);
 			const waiting = blocked ?? (idle ? idleStatus(schedulerState, idleSeconds) : undefined);
@@ -597,7 +575,6 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		startedAt = monotonicNow();
 		firstDataAt = 0;
 		exactOutputTokens = undefined;
-		exactReasoningTokens = undefined;
 		firstDataOutputTokens = undefined;
 		finishedAt = 0;
 		lastOutputAt = 0;
@@ -699,11 +676,10 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		const now = monotonicNow();
 		syncRateClock(schedulerObservation(now), now);
 		const outputTokens = reportedOutputTokens(update);
-		const reasoningTokens = reportedReasoningTokens(update);
 		const terminal = update.type === "done" || update.type === "error";
 		const hasDelta = ["thinking_delta", "text_delta", "toolcall_delta"].includes(update.type) &&
 			typeof update.delta === "string" && update.delta.length > 0;
-		const advanced = observeOutput(outputTokens, reasoningTokens, hasDelta, now);
+		const advanced = observeOutput(outputTokens, hasDelta, now);
 		// Usage can advance before the adapter releases buffered tool-call text.
 		// Duplicate counters, empty deltas and lifecycle events are not new output.
 			if (firstDataAt === 0 && advanced && !terminal) {
@@ -757,9 +733,7 @@ export default function qwenProgress(pi, { scheduler = createSchedulerTelemetry(
 		if (startedAt === 0 || event.message?.role !== "assistant") return;
 		clearRequestContext();
 		const outputTokens = event.message?.usage?.output;
-		const reasoningTokens = event.message?.usage?.reasoning;
-		observeOutput(Number.isSafeInteger(outputTokens) && outputTokens >= 0 ? outputTokens : undefined,
-			Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0 ? reasoningTokens : undefined);
+		observeOutput(Number.isSafeInteger(outputTokens) && outputTokens >= 0 ? outputTokens : undefined);
 		finishedAt ||= monotonicNow();
 		render();
 	});
