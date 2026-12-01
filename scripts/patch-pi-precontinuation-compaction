@@ -2581,6 +2581,42 @@ def trim_finished_turn_padding(patch: FilePatch) -> FilePatch:
 PATCHES = tuple(trim_finished_turn_padding(patch) for patch in PATCHES)
 
 
+def mark_streaming_scrollback_sources(patch: FilePatch) -> FilePatch:
+    if patch.relative_path != ASSISTANT_RENDERER:
+        return patch
+    updated = patch.new
+    for old, new in (
+        (b"    addResponseMetrics(metrics, background, kind) {\n",
+         b'''    markScrollbackSource(component, block, text, streaming) {
+        if (!streaming && !this.scrollbackSourceKeys) return;
+        this.scrollbackSourceKeys ??= new Map();
+        let key = this.scrollbackSourceKeys.get(block);
+        if (!key) {
+            key = {};
+            this.scrollbackSourceKeys.set(block, key);
+        }
+        component[Symbol.for("pi.tui.scrollbackSource")] = { key, text, streaming };
+    }
+    addResponseMetrics(metrics, background, kind) {
+'''),
+        (b"                this.streamingTextBlocks?.set(i, component);\n",
+         b'''                this.streamingTextBlocks?.set(i, component);
+                this.markScrollbackSource(component, `answer:${i}`, text, isStreaming);
+'''),
+        (b"                    if (incremental) this.thinkingMarkdown.set(thinkingStart, component);\n",
+         b'''                    if (incremental) this.thinkingMarkdown.set(thinkingStart, component);
+                    this.markScrollbackSource(component, `thinking:${thinkingStart}`, text, isStreaming);
+'''),
+    ):
+        updated = updated.replace(old, new)
+    if updated == patch.new:
+        return patch
+    return replace(patch, new=updated, legacy=(patch.new, *patch.legacy))
+
+
+PATCHES = tuple(mark_streaming_scrollback_sources(patch) for patch in PATCHES)
+
+
 def format_combined_turn_total(patch: FilePatch) -> FilePatch:
     old = """        let counts = units;
         if (kind === "Total") {
@@ -2609,8 +2645,10 @@ def format_combined_turn_total(patch: FilePatch) -> FilePatch:
         }
 """.encode("utf-8")
     previous = new.replace("${elapsed} · ${units}`".encode(), b"${elapsed} (${units})`", 1)
+    # The formatting can already be installed without scrollback tracking.
+    formatted_legacy = tuple(variant.replace(old, new) for variant in patch.legacy if old in variant)
     return replace(patch, new=patch.new.replace(old, new),
-                   legacy=(patch.new.replace(old, previous), patch.new, *patch.legacy))
+                   legacy=(patch.new.replace(old, previous), patch.new, *formatted_legacy, *patch.legacy))
 
 
 PATCHES = tuple(format_combined_turn_total(patch) for patch in PATCHES)

@@ -942,6 +942,141 @@ test("assistant streaming stays in normal scrollback with stock terminal output"
   assert.deepEqual(incremental.writes, baseline.writes);
 });
 
+test("structural Markdown updates preserve written scrollback and refresh the visible answer", { skip: !installed }, async () => {
+  const { AssistantMessageComponent, Text, TuiMainScreen, markdownTheme } = await modules();
+  const writes = [];
+  const terminal = { columns: 72, rows: 20, write: (data) => writes.push(data), hideCursor() {}, showCursor() {} };
+  const ui = new TuiMainScreen(terminal);
+  const assistant = new AssistantMessageComponent(undefined, false, markdownTheme);
+  const editor = new Text("Editor", 0, 0);
+  ui.addChild(assistant);
+  ui.addChild(editor);
+
+  const reference = "long-reference-label-for-testing-reflows-across-rows";
+  const paragraphs = Array.from({ length: 80 }, (_, i) => `Paragraph-fixture-${100 + i}.`);
+  let text = `Opening [earlier link][${reference}]. Repeat [another link][${reference}].\n\n` +
+    paragraphs.join("\n\n") + `\n\nVisible [recent link][${reference}].`;
+  const transcript = () => stripVTControlCharacters(ui.previousLines.join("\n")).replace(/\s+/g, " ");
+  const render = (streaming = true, force = false) => {
+    writes.length = 0;
+    const message = { role: "assistant", provider: "qwen-r9700", content: [{ type: "text", text }] };
+    if (!streaming) message.qwenResponseMetrics = { total: { elapsedMs: 2500, tokens: 400 } };
+    assistant.updateContent(message, streaming);
+    ui.renderNow(force);
+    assert.equal(assistant.lastMessage.content[0].text, text);
+    return writes.join("");
+  };
+  const verifyParagraphs = () =>
+    assert.deepEqual(transcript().match(/Paragraph-fixture-\d{3}\./g), paragraphs);
+  const assertNoReplay = (bytes, reason) => {
+    assert.ok(!bytes.includes("\x1b[3J"), reason);
+    assert.ok(!bytes.includes(paragraphs[0]), "terminal writes must not duplicate committed history");
+  };
+
+  render();
+  assert.match(transcript(), /\[earlier link\]/);
+  assert.match(transcript(), /\[recent link\]/);
+  text += "\n\nThis [local link][visible] is still onscreen.";
+  assertNoReplay(render(), "a plain append must not clear scrollback");
+  assert.match(transcript(), /\[local link\]/);
+  text += "\n\n[visible]: https://example.invalid/local";
+  assertNoReplay(render(), "a visible-only Markdown change must not clear scrollback");
+  assert.match(transcript(), /This local link is still onscreen\./);
+  const boundary = ui.previousViewportTop;
+  assert.ok(boundary > 100);
+  const committed = ui.previousLines.slice(0, boundary);
+
+  text += `\n\n[${reference}]: https://example.invalid/\n\nTail after the definition.`;
+  assertNoReplay(render(), "a reflow of an old reference must not clear scrollback");
+  assert.deepEqual(ui.previousLines.slice(0, boundary), committed);
+  assert.match(transcript(), /recent link/, "the already-streamed tail remains intact");
+  assert.match(transcript(), /Tail after the definition\./);
+  verifyParagraphs();
+
+  text += "\n\nLast streamed paragraph.";
+  assertNoReplay(render(), "a new streamed paragraph still reaches the visible tail");
+  assertNoReplay(render(false), "final Markdown and timing must not clear scrollback");
+  assert.deepEqual(ui.previousLines.slice(0, boundary), committed);
+  assert.match(transcript(), /Last streamed paragraph\./);
+  assert.match(transcript(), /Total 2\.5s · 400 tok generated/);
+  verifyParagraphs();
+
+  editor.setText("Next prompt");
+  writes.length = 0;
+  ui.renderNow();
+  assertNoReplay(writes.join(""), "an idle footer or editor update must not replay the old answer");
+  assert.match(transcript(), /Next prompt/);
+  verifyParagraphs();
+
+  terminal.columns = 90;
+  assert.ok(render(false).includes("\x1b[3J"), "a real resize still reflows and redraws the transcript");
+  assert.match(transcript(), /Opening earlier link\./);
+  verifyParagraphs();
+  assert.ok(render(false, true).includes("\x1b[3J"), "an explicit redraw remains available");
+  verifyParagraphs();
+});
+
+test("an open Markdown block can change syntax without replaying or losing streamed text", { skip: !installed }, async () => {
+  const { AssistantMessageComponent, TuiMainScreen, markdownTheme } = await modules();
+  const writes = [];
+  const terminal = { columns: 72, rows: 20, write: (data) => writes.push(data), hideCursor() {}, showCursor() {} };
+  const ui = new TuiMainScreen(terminal);
+  const assistant = new AssistantMessageComponent(undefined, false, markdownTheme);
+  ui.addChild(assistant);
+
+  const markers = Array.from({ length: 160 }, (_, i) => `Syntax-fixture-${100 + i}`);
+  let text = markers.map((marker) => `${marker} belongs to the same paragraph.`).join("\n");
+  const render = (streaming = true) => {
+    writes.length = 0;
+    assistant.updateContent({ role: "assistant", provider: "qwen-r9700", content: [{ type: "text", text }] }, streaming);
+    ui.renderNow();
+    const transcript = stripVTControlCharacters(ui.previousLines.join("\n")).replace(/\s+/g, " ");
+    assert.deepEqual(transcript.match(/Syntax-fixture-\d{3}/g), markers);
+    return { transcript, bytes: writes.join("") };
+  };
+
+  render();
+  const prefix = ui.previousLines.slice(0, ui.previousViewportTop);
+  assert.ok(prefix.length > 100);
+  // This Setext underline can restyle the entire open paragraph, including
+  // rows already in terminal scrollback, leaving no same-style anchor there.
+  text += "\n---\n\nNew streamed continuation.";
+  let frame = render();
+  assert.ok(!frame.bytes.includes("\x1b[3J"));
+  assert.ok(!frame.bytes.includes(markers[0]));
+  assert.deepEqual(ui.previousLines.slice(0, prefix.length), prefix);
+  assert.match(frame.transcript, /New streamed continuation\./);
+  text += " This sentence was appended after the syntax change.";
+  frame = render(false);
+  assert.ok(!frame.bytes.includes("\x1b[3J"));
+  assert.match(frame.transcript, /New streamed continuation\. This sentence was appended after the syntax change\./);
+  assert.equal(assistant.lastMessage.content[0].text, text);
+});
+
+test("fullscreen retains its own scroll position through streamed appends and resize", { skip: !installed }, async () => {
+  const { ScrollView, TuiAltScreen } = await modules();
+  const terminal = { columns: 70, rows: 25, write() {} };
+  const ui = new TuiAltScreen(terminal);
+  const paragraphs = Array.from({ length: 200 }, (_, i) => `Synthetic fullscreen row ${i}`);
+  const view = new ScrollView({ render: () => paragraphs, invalidate() {} }, { follow: "end", primary: true });
+  ui.requestRender = () => {};
+  ui.altScreenActive = true;
+  ui.setLayoutRoot(view);
+  ui.renderNow();
+  ui.scrollBy(-120);
+  const anchor = view.scrollTop;
+  assert.equal(anchor, 55);
+  assert.equal(ui.isFollowingOutput, false);
+  for (let i = 0; i < 5; i++) {
+    paragraphs.push(`Streamed row ${i}`);
+    ui.renderNow();
+    assert.equal(view.scrollTop, anchor);
+  }
+  terminal.rows = 30;
+  ui.renderNow();
+  assert.equal(view.scrollTop, anchor);
+});
+
 test("visible answer rows remain incremental with Pi's default Mermaid transformer and still match final rendering", { skip: !installed }, async () => {
   const { AssistantMessageComponent, markdownTheme, theme } = await modules();
   const { createMermaidMarkdownTransformer } = await load("pi-coding-agent/dist/modes/interactive/components/mermaid.js");

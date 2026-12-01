@@ -10,11 +10,7 @@ from pathlib import Path
 
 from pi_streaming_markdown_patch import patch_markdown, patch_streaming_transform
 from pi_streaming_screen_patch import (
-    patch_main_screen,
-    patch_mosh_grow,
-    patch_mosh_keyboard,
-    patch_tui,
-    replace,
+    patch_main_screen, patch_mosh_keyboard, patch_mosh_grow, patch_pinned_scrollback, patch_tui, replace,
 )
 
 
@@ -34,7 +30,7 @@ PATCHES = {
     ),
     "tui-main-screen.js": (
         "c039d81fb26597669b13fd249dd4bf685c9a7608e3eb0c9bb3460df89271cd49",
-        "416ee1ed3845464512e258a3ffc7e68a2c916e52f99a927a775295325e1bebe6",
+        "547a1624e2072416e79331e086107faa8fb2f993e869c4afc06ab5e5e8c312e5",
         patch_main_screen,
     ),
 }
@@ -43,9 +39,11 @@ UPGRADES = {
     ("components/markdown.js", "49fdc21a28eeabf6a95dde6bb601944928718aea9dc21bbfffb00bd6f1c03fbf"):
         patch_streaming_transform,
     ("tui-main-screen.js", "f3d53e0a4e07a30bef27e43b61b90ac5f0d39689e24c43fc0a6fb9011ec6b26f"):
-        patch_mosh_grow,
+        lambda data: patch_pinned_scrollback(patch_mosh_grow(data)),
     ("tui-main-screen.js", "1459800fcdbfefb98bd2d80a5cfd7a3fec981d15bfdfe20d7badf8f1b37b2e9a"):
-        patch_mosh_keyboard,
+        lambda data: patch_pinned_scrollback(patch_mosh_keyboard(data)),
+    ("tui-main-screen.js", "416ee1ed3845464512e258a3ffc7e68a2c916e52f99a927a775295325e1bebe6"):
+        patch_pinned_scrollback,
 }
 MODULES = {
     "components/pi-streaming-markdown.mjs": "pi-streaming-markdown.mjs",

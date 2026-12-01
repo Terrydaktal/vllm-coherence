@@ -1,9 +1,62 @@
 export const RENDER_CHUNKS = Symbol.for("pi.tui.renderChunks");
+const SCROLLBACK_SOURCE = Symbol.for("pi.tui.scrollbackSource");
+let capture;
 
-export function renderChunks(component, width) {
+function componentRows(component, width) {
   return typeof component[RENDER_CHUNKS] === "function"
     ? component[RENDER_CHUNKS](width)
     : [component.render(width)];
+}
+
+export function renderChunks(component, width) {
+  const source = capture && component[SCROLLBACK_SOURCE];
+  if (!source) return componentRows(component, width);
+  const { key, text, streaming } = source;
+  const previous = capture.previous?.get(key);
+  let pinned = capture.pins?.get(key) ?? previous?.pinned;
+  if (pinned && !text.startsWith(pinned.text)) pinned = undefined;
+  if (!pinned && !streaming && !previous?.streaming) return componentRows(component, width);
+
+  let chunks, continuation;
+  if (pinned) {
+    const suffix = text.slice(pinned.text.length);
+    if (!suffix.trim()) {
+      chunks = pinned.chunks;
+    } else {
+      if (previous?.component === component && previous.pinned === pinned) {
+        continuation = previous.continuation;
+      }
+      if (continuation) {
+        continuation.setStreamingText(suffix);
+      } else {
+        continuation = new component.constructor(suffix, component.paddingX, component.paddingY,
+          component.theme, component.defaultTextStyle, component.options);
+      }
+      chunks = [...pinned.chunks, ...componentRows(continuation, width)];
+    }
+  } else {
+    chunks = componentRows(component, width);
+  }
+  capture.sources.set(key, { text, streaming, chunks, pinned, component, continuation });
+  return chunks;
+}
+
+// A terminal cannot edit archived rows. Freeze the old visual rendering at
+// the source offset it actually displayed, then render any new suffix once.
+// This avoids trying to align arbitrary Markdown reflow by equal-looking rows.
+export function pinScrollbackSources(previous, sources) {
+  if (!previous || !sources) return undefined;
+  const pins = new Map();
+  for (const [key, current] of sources) {
+    const old = previous.get(key);
+    if (!old || !current.text.startsWith(old.text) ||
+        (current.text === old.text && (!old.streaming || current.streaming))) continue;
+    const rows = old.chunks.flat();
+    const updated = current.chunks.flat();
+    if (!rows.length || rows.every((row, i) => row === updated[i])) continue;
+    pins.set(key, { text: old.text, chunks: old.chunks });
+  }
+  return pins.size ? pins : undefined;
 }
 
 function commonPrefix(chunks, previousChunks, limit) {
@@ -23,12 +76,22 @@ function commonPrefix(chunks, previousChunks, limit) {
   return rows;
 }
 
-export function prepareScreenFrame(tui, width, height) {
+export function prepareScreenFrame(tui, width, height, pins) {
   if (tui.hasOverlayEntries) {
-    return { lines: tui.render(width), chunks: undefined, reusedPrefix: 0 };
+    return { lines: tui.render(width), chunks: undefined, reusedPrefix: 0, sources: undefined };
   }
 
-  const rendered = renderChunks(tui, width);
+  const previous = tui.previousWidth === width && tui.previousHeight === height
+    ? tui.previousScrollbackSources : undefined;
+  const priorCapture = capture;
+  const sources = new Map();
+  let rendered;
+  capture = { previous, pins, sources };
+  try {
+    rendered = renderChunks(tui, width);
+  } finally {
+    capture = priorCapture;
+  }
   // Only opt in when a component provides immutable, potentially reusable rows.
   // Snapshot any mutable rows so a custom component may safely reuse its array.
   const chunks = rendered.some(Object.isFrozen)
@@ -52,5 +115,5 @@ export function prepareScreenFrame(tui, width, height) {
     }
     row += chunk.length;
   }
-  return { lines, chunks, reusedPrefix };
+  return { lines, chunks, reusedPrefix, sources };
 }

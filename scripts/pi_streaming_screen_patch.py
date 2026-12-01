@@ -162,11 +162,63 @@ import { prepareScreenFrame } from "./pi-streaming-screen.mjs";''',
         b'''        if (firstChanged !== -1 && (this.previousKittyImageIds.size || newKittyImageIds.size)) {
             const expandedRange = this.expandChangedRangeForKittyImages''',
     )
-    return replace(
+    return patch_pinned_scrollback(replace(
         source,
         b'''        if (firstChanged === -1) {
             this.positionHardwareCursor''',
         b'''        if (firstChanged === -1) {
             this.previousRenderChunks = chunks;
             this.positionHardwareCursor''',
+    ))
+
+
+def patch_pinned_scrollback(source: bytes) -> bytes:
+    source = replace(
+        source,
+        b'import { prepareScreenFrame } from "./pi-streaming-screen.mjs";',
+        b'import { pinScrollbackSources, prepareScreenFrame } from "./pi-streaming-screen.mjs";',
     )
+    source = replace(
+        source,
+        b"    previousRenderChunks;\n",
+        b"    previousRenderChunks;\n    previousScrollbackSources;\n",
+    )
+    source = replace(
+        source,
+        b"        this.previousRenderChunks = undefined;\n",
+        b"        this.previousRenderChunks = undefined;\n        this.previousScrollbackSources = undefined;\n",
+        count=2,
+    )
+    source = replace(source, b"    doRender() {", b"    doRender(scrollbackPins) {")
+    source = replace(
+        source,
+        b"        const { lines, chunks, reusedPrefix } = prepareScreenFrame(this, width, height);",
+        b"""        const { lines, chunks, reusedPrefix, sources } = prepareScreenFrame(this, width, height, scrollbackPins);""",
+    )
+    for indent, count in ((b" " * 12, 3), (b" " * 8, 1)):
+        anchor = b"\n" + indent + b"this.previousRenderChunks = chunks;"
+        source = replace(
+            source, anchor, anchor + b"\n" + indent + b"this.previousScrollbackSources = sources;", count=count,
+        )
+    source = replace(
+        source,
+        b"        // Find first and last changed lines\n",
+        b"""        const preserveScrollback = () => {
+            if (scrollbackPins || widthChanged || heightChanged || this.previousKittyImageIds.size || newKittyImageIds.size)
+                return false;
+            const pins = pinScrollbackSources(this.previousScrollbackSources, sources);
+            if (!pins) return false;
+            this.doRender(pins);
+            return true;
+        };
+        // Find first and last changed lines
+""",
+    )
+    for anchor in (
+        b"                if (targetRow < prevViewportTop) {\n",
+        b"                if (extraLines > height) {\n",
+        b"        if (firstChanged < prevViewportTop) {\n",
+    ):
+        indent = anchor[: len(anchor) - len(anchor.lstrip())]
+        source = replace(source, anchor, anchor + indent + b"    if (preserveScrollback()) return;\n")
+    return source
