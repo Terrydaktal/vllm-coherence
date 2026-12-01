@@ -20,10 +20,17 @@ export function withGrepWrapper(context, shellPath) {
   // The locale change stays in one subshell and never reaches either backend.
   const prefix = `if [ -n "\${BASH_VERSION-}" ]; then
 \tgrep() {
+\t\tif [[ $# == 1 && ( $1 == --version || $1 == -V ) ]]; then
+\t\t\tcommand grep "$@"
+\t\t\treturn
+\t\tfi
 \t\tif [[ \${GREP2RG_EXPERIMENTAL_RG-} != 1 ]]; then
+\t\t\tlocal _grep2rg_rust=\${GREP2RG_RUST_BINARY-}
 \t\t\tif [[ \${GREP2RG_ACCELERATION-} == gnu || ! -e /proc/"$BASHPID"/fd/0 || ! -e /proc/"$BASHPID"/fd/1 || ! -e /proc/"$BASHPID"/fd/2 ]]; then
 \t\t\t\tcommand grep "$@"
-\t\t\telif [[ \${GREP2RG_ENGINE-} != c && -x ${quote(rustPath)} ]]; then
+\t\t\telif [[ \${GREP2RG_ENGINE-} != c && \${_grep2rg_rust} == /* && -f \${_grep2rg_rust} && -x \${_grep2rg_rust} ]]; then
+\t\t\t\tcommand "\${_grep2rg_rust}" "$@"
+\t\t\telif [[ \${GREP2RG_ENGINE-} != c && -f ${quote(rustPath)} && -x ${quote(rustPath)} ]]; then
 \t\t\t\tcommand ${quote(rustPath)} "$@"
 \t\t\telif [[ -x ${quote(nativePath)} ]]; then
 \t\t\t\tcommand ${quote(nativePath)} "$@"

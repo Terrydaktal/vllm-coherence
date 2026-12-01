@@ -1116,8 +1116,12 @@ declare -a pi_options=(
 if [[ -f $formal_english_audit_extension ]]; then
 	pi_options+=(--extension "$formal_english_audit_extension")
 fi
+declare -a search_engine_env=(
+	"GREP2RG_RUST_BINARY=${GREP2RG_RUST_BINARY-$HOME/Dev/grep2rg/rust/target/release/grep2rg-rust}"
+	"FIND2FD_RUST_BINARY=${FIND2FD_RUST_BINARY-$HOME/Dev/find2fd/rust/target/release/find2fd-rust}"
+)
 if [[ -t 0 && -t 1 ]]; then
-	env PI_CODING_AGENT_DIR="$agent_dir" PI_OFFLINE=1 \
+	env "${search_engine_env[@]}" PI_CODING_AGENT_DIR="$agent_dir" PI_OFFLINE=1 \
 		QWEN_PI_LATEST_LAUNCHER="$pi_link" QWEN_PI_RUNNING_RELEASE='' \
 		QWEN_PI_BUILD_PROFILE="$project_root/scripts/pi-remote-qwen-radiance" \
 		UV_CACHE_DIR=/data/.cache/uv \
@@ -1131,7 +1135,7 @@ if [[ -t 0 && -t 1 ]]; then
 		"$pi_link" --model "$PI_MODEL" --thinking "$thinking" \
 		"${pi_options[@]}" "${pi_args[@]}" {local_port_lock_fd}>&- </dev/tty
 else
-	env PI_CODING_AGENT_DIR="$agent_dir" PI_OFFLINE=1 \
+	env "${search_engine_env[@]}" PI_CODING_AGENT_DIR="$agent_dir" PI_OFFLINE=1 \
 		QWEN_PI_LATEST_LAUNCHER="$pi_link" QWEN_PI_RUNNING_RELEASE='' \
 		QWEN_PI_BUILD_PROFILE="$project_root/scripts/pi-remote-qwen-radiance" \
 		UV_CACHE_DIR=/data/.cache/uv \

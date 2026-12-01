@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,11 +16,13 @@ const { withSearchWrappers } = await import(pathToFileURL(join(sourceRoot, "inte
 const env = { ...process.env, LC_ALL: "C" };
 delete env.GREP2RG_EXPERIMENTAL_RG;
 delete env.FIND2FD_EXPERIMENTAL_FD;
-const execute = (command, cwd, wrapped = true) => {
-  const context = { command, env };
-  const source = wrapped ? withSearchWrappers(context, "/usr/bin/bash").command : command;
-  const result = spawnSync("/usr/bin/bash", ["--noprofile", "--norc", "-c", source],
-    { cwd, env, encoding: "utf8", timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
+delete env.GREP2RG_RUST_BINARY;
+delete env.FIND2FD_RUST_BINARY;
+const execute = (command, cwd, wrapped = true, commandEnv = env) => {
+  const context = { command, cwd, env: commandEnv };
+  const shell = wrapped ? withSearchWrappers(context, "/usr/bin/bash") : context;
+  const result = spawnSync("/usr/bin/bash", ["--noprofile", "--norc", "-c", shell.command],
+    { cwd, env: shell.env, encoding: "utf8", timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
   assert.equal(result.error, undefined);
   return { status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr };
 };
@@ -41,6 +43,7 @@ test("combined search wrappers preserve GNU bytes, diagnostics, status and Bash 
     "grep -LF absent tree/a.txt",
     "grep -q alpha missing tree/a.txt",
     "grep --does-not-exist alpha tree/a.txt",
+    "grep --version",
     "printf 'alpha\\nbeta 12\\n' | grep -E '[0-9]+'",
     "grep -F -f <(printf 'alpha\\n') tree/a.txt",
     "find tree -type f -name '*.txt'",
@@ -48,6 +51,7 @@ test("combined search wrappers preserve GNU bytes, diagnostics, status and Bash 
     "find tree -name .hidden -prune -o -type f -print",
     "find tree -maxdepth 1 -type f -exec wc -c '{}' +",
     "find missing -print",
+    "find --version",
     "find tree -type invalid",
     "set -eu; grep -F alpha tree/a.txt; find tree -name a.txt",
     "command grep -nF alpha tree/a.txt; command find tree -name a.txt",
@@ -162,23 +166,67 @@ process.exit(child.status ?? 1);
   t.diagnostic("25,600 owned directories; four GNU byte/order comparisons; four explicit experimental fd searches");
 });
 
-test("default combined model hook launches both Rust engines without Node, fd or rg", t => {
+test("local Rust overrides execute rebuilt binaries on the next model shell call", t => {
+  const cwd = mkdtempSync(join(tmpdir(), "coherence-search-local-rust-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const directory = join(cwd, "local builds 'quoted'");
+  mkdirSync(directory);
+  const grep = join(directory, "grep2rg-rust"), find = join(directory, "find2fd-rust");
+  const localEnv = { ...env, GREP2RG_RUST_BINARY: grep, FIND2FD_RUST_BINARY: find };
+
+  for (const version of ["first", "rebuilt"]) {
+    for (const [binary, tool] of [[grep, "grep"], [find, "find"]]) {
+      writeFileSync(`${binary}.new`, `#!/bin/sh\nprintf '%s\\n' '${tool} ${version}'\nprintf '[%s]\\n' "$@"\n`,
+        { mode: 0o755 });
+      renameSync(`${binary}.new`, binary);
+    }
+    assert.deepEqual(execute("grep -Fn -- 'two words' 'file name'; find tree -name 'two words'", cwd, true, localEnv), {
+      status: 0, signal: null, stderr: "",
+      stdout: `grep ${version}\n[-Fn]\n[--]\n[two words]\n[file name]\nfind ${version}\n[tree]\n[-name]\n[two words]\n`,
+    });
+  }
+  const versions = "grep --version; find --version";
+  assert.deepEqual(execute(versions, cwd, true, localEnv), execute(versions, cwd, false));
+});
+
+test("default and unusable overrides launch packaged Rust engines without Node, fd or rg", t => {
   const cwd = mkdtempSync(join(tmpdir(), "coherence-search-rust-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   mkdirSync(join(cwd, "tree"));
   writeFileSync(join(cwd, "tree", "a.txt"), "alpha\nbeta\nalpha\n");
+  writeFileSync(join(cwd, "relative"), "#!/bin/sh\nexit 9\n", { mode: 0o755 });
+  writeFileSync(join(cwd, "nonexecutable"), "#!/bin/sh\nexit 9\n");
   const command = "grep -aFn alpha tree/a.txt; find tree -type f -name '*.txt' -print0";
-  const context = withSearchWrappers({ command, env }, "/usr/bin/bash");
   const trace = join(cwd, "exec.trace");
-  const observed = spawnSync("/usr/bin/strace", ["-f", "-qq", "-e", "execve", "-o", trace,
-    "/usr/bin/bash", "--noprofile", "--norc", "-c", context.command],
-  { cwd, env, encoding: "utf8", timeout: 10000 });
-  assert.equal(observed.error, undefined);
-  assert.deepEqual({ status: observed.status, signal: observed.signal, stdout: observed.stdout, stderr: observed.stderr },
-    execute(command, cwd, false));
-  const executions = readFileSync(trace, "utf8");
-  assert.match(executions, /rust\/target\/release\/grep2rg-rust/);
-  assert.match(executions, /rust\/target\/release\/find2fd-rust/);
-  assert.doesNotMatch(executions, /execve\("[^"\n]*\/(?:node|fd|fdfind|rg|grep2rg-native)"/);
+  for (const override of [undefined, "./relative", cwd, join(cwd, "missing"), join(cwd, "nonexecutable")]) {
+    const commandEnv = override === undefined ? env
+      : { ...env, GREP2RG_RUST_BINARY: override, FIND2FD_RUST_BINARY: override };
+    const context = withSearchWrappers({ command, cwd, env: commandEnv }, "/usr/bin/bash");
+    const observed = spawnSync("/usr/bin/strace", ["-f", "-qq", "-e", "execve", "-o", trace,
+      "/usr/bin/bash", "--noprofile", "--norc", "-c", context.command],
+    { cwd, env: context.env, encoding: "utf8", timeout: 10000 });
+    assert.equal(observed.error, undefined);
+    assert.deepEqual({ status: observed.status, signal: observed.signal, stdout: observed.stdout, stderr: observed.stderr },
+      execute(command, cwd, false), `override ${override ?? "unset"}`);
+    const executions = readFileSync(trace, "utf8");
+    assert.match(executions, /rust\/target\/release\/grep2rg-rust/);
+    assert.match(executions, /rust\/target\/release\/find2fd-rust/);
+    assert.doesNotMatch(executions, /execve\("[^"\n]*\/(?:node|fd|fdfind|rg|grep2rg-native)"/);
+  }
   assert.equal(execute("type -t grep; type -t find", cwd, false).stdout, "file\nfile\n");
+});
+
+test("model grep accelerates UTF-8 source searches and preserves GNU binary output", t => {
+  const cwd = mkdtempSync(join(tmpdir(), "coherence-search-utf8-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, "tree"));
+  const text = join(cwd, "tree", "text.txt");
+  writeFileSync(text, "alpha\nbeta\nalpha\n");
+  const command = "LC_ALL=C.UTF-8 GREP2RG_ENGINE_REPORT=engine.json grep -rnF alpha tree";
+  for (const binary of [false, true]) {
+    if (binary) writeFileSync(join(cwd, "tree", "binary.txt"), Buffer.from("alpha\0tail\n"));
+    assert.deepEqual(execute(command, cwd), execute(command, cwd, false));
+    const report = JSON.parse(readFileSync(join(cwd, "engine.json"), "utf8"));
+    assert.equal(report.engine, binary ? "gnu" : "rust");
+  }
 });

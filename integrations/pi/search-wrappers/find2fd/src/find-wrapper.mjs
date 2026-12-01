@@ -13,6 +13,10 @@ export function withFindWrapper(context, shellPath) {
   if (shellPath && !/^bash(?:\.exe)?$/.test(basename(shellPath))) return context;
   const prefix = `if [ -n "\${BASH_VERSION-}" ]; then
 \tfind() {
+\t\tif [[ $# == 1 && ( $1 == --version || $1 == -V ) ]]; then
+\t\t\tcommand find "$@"
+\t\t\treturn
+\t\tfi
 \t\tif [[ \${FIND2FD_ACCELERATION-} == off || \${FIND2FD_ACCELERATION-} == 0 || (\${FIND2FD_EXPERIMENTAL_FD+x} && \${FIND2FD_EXPERIMENTAL_FD-} != 1) ]]; then
 \t\t\tcommand find "$@"
 \t\t\treturn
@@ -22,9 +26,11 @@ export function withFindWrapper(context, shellPath) {
 \t\t\treturn
 \t\tfi
 \t\tif [[ \${FIND2FD_EXPERIMENTAL_FD-} != 1 ]]; then
-\t\t\tlocal _find2fd_rust=\${FIND2FD_RUST_BINARY:-${quote(rustPath)}}
-\t\t\tif [[ -f \${_find2fd_rust} && -x \${_find2fd_rust} ]]; then
+\t\t\tlocal _find2fd_rust=\${FIND2FD_RUST_BINARY-}
+\t\t\tif [[ \${_find2fd_rust} == /* && -f \${_find2fd_rust} && -x \${_find2fd_rust} ]]; then
 \t\t\t\tcommand "\${_find2fd_rust}" "$@"
+\t\t\telif [[ -f ${quote(rustPath)} && -x ${quote(rustPath)} ]]; then
+\t\t\t\tcommand ${quote(rustPath)} "$@"
 \t\t\telse
 \t\t\t\tcommand find "$@"
 \t\t\tfi

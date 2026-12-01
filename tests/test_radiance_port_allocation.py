@@ -134,6 +134,7 @@ if [[ ${1:-} == --version ]]; then
 fi
 printf '%s\\n' "$QWEN_RADIANCE_LOCAL_PORT" >>"$HOME/selected-ports"
 printf '%s\\n' "$QWEN_RADIANCE_GPU_TEMPERATURE_STATE" >>"$HOME/temperature-states"
+printf '%s\\n' "${GREP2RG_RUST_BINARY-}" "${FIND2FD_RUST_BINARY-}" >"$HOME/search-engines"
 [[ $QWEN_RADIANCE_CONTAINER == qwen38-27b-uncensored-mxfp4-public-snapshot-candidate ]]
 while [[ ! -e $HOME/release-pi ]]; do
     sleep 0.05
@@ -184,6 +185,30 @@ def test_omitted_radiance_port_stays_automatic_when_reusing_through_main_launche
     expected = "local API:    automatic; first free port in 8012..8099"
     assert expected in direct.stdout
     assert expected in delegated.stdout
+
+
+def test_radiance_launcher_passes_desktop_search_engine_paths_to_pi(tmp_path: Path) -> None:
+    environment, home, project = _fake_environment(tmp_path)
+    custom_grep = tmp_path / "alternate build" / "grep2rg-rust"
+    environment["GREP2RG_RUST_BINARY"] = str(custom_grep)
+    environment.pop("FIND2FD_RUST_BINARY", None)
+    (home / "release-pi").touch()
+
+    result = subprocess.run(
+        [str(RADIANCE_LAUNCHER), "--reuse-existing", "--no-install"],
+        cwd=project,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (home / "search-engines").read_text(encoding="utf-8").splitlines() == [
+        str(custom_grep),
+        str(home / "Dev/find2fd/rust/target/release/find2fd-rust"),
+    ]
 
 
 def test_concurrent_radiance_launchers_reserve_distinct_ports(tmp_path: Path) -> None:
