@@ -493,6 +493,73 @@ TOOL_ARGUMENT_PREVIEW_TIMING = FilePatch(
 TRANSPORT_PATCHES += (TOOL_ARGUMENT_PREVIEW, TOOL_ARGUMENT_PREVIEW_TIMING)
 PATCHES += (TOOL_ARGUMENT_PREVIEW, TOOL_ARGUMENT_PREVIEW_TIMING)
 
+# Preserve cancellation during Qwen request setup. An unrelated provider
+# failure can arrive while the signal is cancelled, so use the original
+# reason object (or its direct wrapper) rather than comparing error text.
+PATCHES += (
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-ai/dist/api/lazy.js",
+        preimage_sha256="4b8083fd71cbbe2ed01be00fc6ae9bc67f84aa7bf50ef815f7863e156a3e003c",
+        old=b"""export function lazyStream(model, setup) {
+    const outer = new AssistantMessageEventStream();
+    setup()
+        .then((inner) => forwardStream(outer, inner))
+        .catch((error) => {
+        const message = createSetupErrorMessage(model, error);
+        outer.push({ type: "error", reason: "error", error: message });
+        outer.end(message);
+    });
+""",
+        new=b"""export function lazyStream(model, setup, signal) {
+    const outer = new AssistantMessageEventStream();
+    setup()
+        .then((inner) => forwardStream(outer, inner))
+        .catch((error) => {
+        const message = createSetupErrorMessage(model, error);
+        if (signal?.aborted && (error === signal.reason || error?.cause === signal.reason)) {
+            message.stopReason = "aborted";
+            message.errorMessage = "Operation aborted";
+        }
+        outer.push({ type: "error", reason: message.stopReason, error: message });
+        outer.end(message);
+    });
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/model-runtime.js",
+        preimage_sha256="f1d32af458229981db68d587df88d10bce7317f4e4916cd0f04b803d7b64f091",
+        old=b"""    streamSimple(model, context, options) {
+        return lazyStream(model, async () => {
+            const prepared = await this.prepareRequest(model, options);
+            return prepared.provider.streamSimple(prepared.model, context, prepared.options);
+        });
+    }
+""",
+        new=b"""    streamSimple(model, context, options) {
+        return lazyStream(model, async () => {
+            const prepared = await this.prepareRequest(model, options);
+            return prepared.provider.streamSimple(prepared.model, context, prepared.options);
+        }, model.provider === "qwen-r9700" ? options?.signal : undefined);
+    }
+""",
+    ),
+    FilePatch(
+        relative_path="node_modules/@earendil-works/pi-coding-agent/dist/core/provider-composer.js",
+        preimage_sha256="0aa496b035f94f82d09f779e60e30c26e4391b0c5c5f2b1a314c134874b2b174",
+        old=b"""            ? api.streamSimple(model, context, options)
+            : api.stream(model, context, options);
+    });
+    const provider = {
+""",
+        new=b"""            ? api.streamSimple(model, context, options)
+            : api.stream(model, context, options);
+    }, model.provider === "qwen-r9700" ? options?.signal : undefined);
+    const provider = {
+""",
+    ),
+)
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
