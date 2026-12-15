@@ -1,0 +1,36 @@
+name: aimgr integration
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  manager:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: inference
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/aimgr
+          ref: 89e9804bbbd4b05a7be0d401b86d2261955291c4
+          path: aimgr
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Check the gateway, worker adapters, scheduler and telemetry
+        working-directory: aimgr
+        run: |
+          set -euo pipefail
+          test -f ../inference/src/qwen_r9700_lab/radiance_backend.py
+          args=()
+          if [[ ! -e ../inference/runtime/vision/worker.py && ! -e ../inference/integrations/pi/backend-lifecycle.json ]]; then
+            echo 'This engine predates the split. Check its shared API and run standalone manager tests.'
+            args+=(--standalone)
+          fi
+          uv run --frozen --python 3.12 python -m pytest -q -rs "${args[@]}"
