@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Terrydaktal/aimgr
-          ref: 89e9804bbbd4b05a7be0d401b86d2261955291c4
+          ref: a8a6048469025fe236b97af23fd06a39739a085d
           path: aimgr
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
